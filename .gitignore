@@ -1,0 +1,12 @@
+# Output spreadsheets
+*.xlsx
+
+# Test artifacts
+test*.xlsx
+_pagination_test.py
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
