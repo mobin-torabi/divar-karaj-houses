@@ -1,14 +1,20 @@
 """
-Divar Karaj residential-for-sale scraper.
+Divar Karaj house scraper (apartments + residential villa-houses).
 
-Collects house/apartment/villa/land sale listings in Karaj (city id 2) from
-Divar's public API and writes one row per listing, with as many attributes as
-Divar exposes, to an .xlsx file.
+Collects residential dwelling sale listings in Karaj (city id 2) from Divar's
+public API and writes one house per row to an .xlsx, capturing as many
+attributes as Divar exposes. Garden-villas (باغ‌ویلا) and bare land are excluded.
 
 Usage:
-    py -3 divar_karaj_scraper.py            # default: ~500 listings
-    py -3 divar_karaj_scraper.py --max 100  # custom cap
-    py -3 divar_karaj_scraper.py --all      # everything Divar will paginate
+    py -3 divar_karaj_scraper.py                         # ~500 listings, sorted by price desc
+    py -3 divar_karaj_scraper.py --max 100
+    py -3 divar_karaj_scraper.py --all
+    py -3 divar_karaj_scraper.py --sort area --order asc
+    py -3 divar_karaj_scraper.py --sort type,price       # multi-key
+
+Sort keys: price, ppm, area, year, rooms, type, neighborhood, floor
+(You can also just open the .xlsx and use Excel's column filter arrows to
+re-sort by any column interactively.)
 """
 
 import argparse
@@ -16,6 +22,7 @@ import json
 import re
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 
 import requests
@@ -31,24 +38,46 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+try:
+    from num2fawords import words as _fa_words
+except ImportError:
+    _fa_words = None
+
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
 CITY_ID = "2"                       # Karaj
-CATEGORY = "residential-sell"       # all residential for sale (apartment+villa+land)
+# Residential dwellings only: apartments + houses/villas. Garden-villas are
+# filtered out below; bare land (plot-old) is not fetched at all.
+CATEGORIES = ["house-villa-sell", "apartment-sell"]
+APARTMENT_CATEGORY = "apartment-sell"   # never garden-filtered
 LIST_URL = "https://api.divar.ir/v8/postlist/w/search"
 DETAIL_URL = "https://api.divar.ir/v8/posts-v2/web/{token}"
 POST_URL = "https://divar.ir/v/{token}"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
-REQUEST_PAUSE = 1.0                 # seconds between requests (polite)
+REQUEST_PAUSE = 1.0
 TIMEOUT = 30
 RETRIES = 3
-FEATURE_MODAL_TITLE = "ویژگی‌ها و امکانات"   # "Features & Amenities"
+FEATURE_MODAL_TITLE = "ویژگی‌ها و امکانات"
+
+# --- Garden-villa exclusion (applied to house-villa listings only) ---------- #
+# Divar has no structured field separating residential villas from garden-villas,
+# so we use title/neighborhood signals. Tune these lists as needed.
+GARDEN_KEYWORDS = ["باغویلا", "ویلاباغ", "باغچه", "خانهباغ", "خونهباغ",
+                   "ویلاجنگلی", "باغجنگلی", "خانهجنگلی"]
+GARDEN_ZONES = ["کردان", "سهیلیه", "زعفرانیه", "تهراندشت", "سرخاب",
+                "سعیدآباد", "چهارباغ", "کردزار"]
+GARDEN_BARE = re.compile(r"باغ[0-9۰-۹]")   # e.g. "باغ ۵۰۰۰ متری" (an orchard, not a house)
+
+# --- Spam price guard ------------------------------------------------------- #
+# Drop listings with absurd total prices (placeholders like 1,000 Toman or
+# spam like 110 trillion). Rows with no price (negotiable) are kept.
+MIN_PRICE = 100_000_000           # 100 million Toman
+MAX_PRICE = 2_000_000_000_000     # 2 trillion Toman
 
 # Persian/Arabic digits -> ASCII
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
-# Persian key/value spec title -> (english_header, kind). kind: int | price | rooms | text | floor
 KNOWN_SPECS = {
     "متراژ": ("Area (m2)", "int"),
     "متراژ زمین": ("Land area (m2)", "int"),
@@ -56,10 +85,9 @@ KNOWN_SPECS = {
     "اتاق": ("Rooms", "rooms"),
     "اتاق‌ها": ("Rooms", "rooms"),
     "قیمت کل": ("Total price (Toman)", "price"),
-    "قیمت ملک": ("Total price (Toman)", "price"),       # land/garden listings
+    "قیمت ملک": ("Total price (Toman)", "price"),
     "قیمت هر متر": ("Price per m2 (Toman)", "price"),
     "طبقه": ("Floor", "floor"),
-    # --- modal "Features & Amenities" key/value rows ---
     "تعداد واحد در طبقه": ("Units per floor", "int"),
     "تعداد کل طبقات ساختمان": ("Total floors", "int"),
     "جهت ساختمان": ("Orientation", "text"),
@@ -78,9 +106,6 @@ KNOWN_SPECS = {
     "نوع استخر": ("Pool type", "text"),
 }
 
-# FEATURE_ROW / GROUP_FEATURE_ROW carry a stable icon_name -> (header, persian_label_prefix)
-# prefix None  => boolean feature (Yes/No, "... ندارد" means No)
-# prefix set   => valued feature; value = title with the prefix stripped off
 FEATURE_ICON_MAP = {
     "ELEVATOR": ("Elevator", None),
     "PARKING": ("Parking", None),
@@ -93,20 +118,12 @@ FEATURE_ICON_MAP = {
     "THERMOMETER": ("Hot water", "تأمین‌کننده آب گرم"),
 }
 
-# Villa/land boolean features that arrive via FEATURE_ROW with a non-standard icon.
-# Keyed by the base title (after stripping a trailing دارد/ندارد).
 PERSIAN_FEATURE_MAP = {
-    "حیاط": "Yard",
-    "استخر": "Pool",
-    "جکوزی": "Jacuzzi",
-    "سونا": "Sauna",
-    "وام": "Loan",
+    "حیاط": "Yard", "استخر": "Pool", "جکوزی": "Jacuzzi", "سونا": "Sauna", "وام": "Loan",
 }
 
-# Spec titles that are noise / not useful as columns
 IGNORE_SPECS = {"تصویر ها برای همین ملک است؟"}
 
-# Category slug -> clean English property type
 PROPERTY_TYPES = {
     "apartment-sell": "Apartment",
     "house-villa-sell": "Villa / House",
@@ -114,11 +131,17 @@ PROPERTY_TYPES = {
     "residential-sell": "Residential",
 }
 
-# Column order for the final sheet (fixed leading columns)
+# Price columns get a Persian "in words" column inserted right after them.
+PRICE_WORD_COLS = {
+    "Total price (Toman)": "Total price (words)",
+    "Price per m2 (Toman)": "Price per m2 (words)",
+}
+
 LEADING_COLS = [
     "Title", "Neighborhood", "Property type",
     "Area (m2)", "Land area (m2)", "Year built", "Rooms",
-    "Total price (Toman)", "Price per m2 (Toman)",
+    "Total price (Toman)", "Total price (words)",
+    "Price per m2 (Toman)", "Price per m2 (words)",
     "Floor", "Floor no", "Total floors", "Units per floor",
     "Elevator", "Parking", "Parking count", "Storage", "Balcony",
     "Bathroom", "Toilets count", "Bathrooms count",
@@ -128,6 +151,19 @@ LEADING_COLS = [
 ]
 TRAILING_COLS = ["Description", "URL", "Token", "Scraped at"]
 NEG_WORDS = ("ندارد", "نیست")
+
+SORT_KEYS = {
+    "price": "Total price (Toman)",
+    "ppm": "Price per m2 (Toman)",
+    "pricepermeter": "Price per m2 (Toman)",
+    "area": "Area (m2)",
+    "year": "Year built",
+    "rooms": "Rooms",
+    "type": "Property type",
+    "neighborhood": "Neighborhood",
+    "hood": "Neighborhood",
+    "floor": "Floor no",
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -147,12 +183,18 @@ def to_int(s):
 def clean_text(s):
     if not isinstance(s, str):
         return s
-    s = re.sub(r"[‌‎‏‪-‮]", " ", s)   # strip RTL/LTR/joiner marks
+    s = re.sub(r"[‌‎‏‪-‮]", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
+def price_words(toman):
+    """Integer Toman -> Persian words, e.g. 4900000000 -> 'چهار میلیارد و نهصد میلیون تومان'."""
+    if not isinstance(toman, int) or _fa_words is None:
+        return None
+    return _fa_words(toman) + " تومان"
+
+
 def parse_floor(value):
-    """'۳ از ۵' -> ('3 of 5', 3, 5)."""
     v = clean_text(fa_to_en(value or ""))
     nums = re.findall(r"\d+", v)
     floor_no = int(nums[0]) if len(nums) >= 1 else None
@@ -163,6 +205,22 @@ def parse_floor(value):
 
 def yes_no(title):
     return "No" if any(clean_text(title).endswith(w) for w in NEG_WORDS) else "Yes"
+
+
+def _norm(s):
+    return re.sub(r"[\s‌‎‏]", "", s or "")
+
+
+def is_garden_villa(title, district):
+    """True if a house-villa listing looks like a garden-villa / orchard (to exclude)."""
+    t = _norm(title) + " " + _norm(district)
+    if any(kw in t for kw in GARDEN_KEYWORDS):
+        return True
+    if any(_norm(z) in t for z in GARDEN_ZONES):
+        return True
+    if GARDEN_BARE.search(t):
+        return True
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -181,39 +239,52 @@ def _request(session, method, url, **kw):
     raise last
 
 
-def fetch_list_page(session, pagination_data=None):
+def fetch_list_page(session, category, pagination_data=None):
     body = {
         "city_ids": [CITY_ID],
-        "search_data": {"form_data": {"data": {"category": {"str": {"value": CATEGORY}}}}},
+        "search_data": {"form_data": {"data": {"category": {"str": {"value": category}}}}},
     }
     if pagination_data:
         body["pagination_data"] = pagination_data
     return _request(session, "POST", LIST_URL, headers=HEADERS, data=json.dumps(body)).json()
 
 
-def iter_list_items(session, max_items):
-    """Yield (token, web_info) up to max_items, paginating as needed."""
-    pagination_data = None
+def collect_tokens(session, max_items):
+    """Collect (token, web_info) across categories, interleaving pages so both
+    apartments and residential villas are represented. Garden-villas are filtered
+    out (on title/neighborhood) before any detail fetch."""
+    collected = []
     seen = set()
-    while len(seen) < max_items:
-        data = fetch_list_page(session, pagination_data)
-        rows = [w for w in data.get("list_widgets", []) if w.get("widget_type") == "POST_ROW"]
-        new = 0
-        for w in rows:
-            payload = w["data"].get("action", {}).get("payload", {})
-            token = payload.get("token")
-            if not token or token in seen:
+    # Per-category paging state.
+    state = {c: {"cursor": None, "done": False} for c in CATEGORIES}
+
+    while len(collected) < max_items and not all(s["done"] for s in state.values()):
+        for category in CATEGORIES:
+            s = state[category]
+            if s["done"] or len(collected) >= max_items:
                 continue
-            seen.add(token)
-            new += 1
-            yield token, payload.get("web_info", {})
-            if len(seen) >= max_items:
-                return
-        pag = data.get("pagination", {})
-        if not pag.get("has_next_page") or new == 0:
-            return
-        pagination_data = pag.get("data")
-        time.sleep(REQUEST_PAUSE)
+            data = fetch_list_page(session, category, s["cursor"])
+            rows = [w for w in data.get("list_widgets", []) if w.get("widget_type") == "POST_ROW"]
+            for w in rows:
+                payload = w["data"].get("action", {}).get("payload", {})
+                token = payload.get("token")
+                if not token or token in seen:
+                    continue
+                wi = payload.get("web_info", {})
+                if category != APARTMENT_CATEGORY and is_garden_villa(
+                        wi.get("title", ""), wi.get("district_persian", "")):
+                    continue
+                seen.add(token)
+                collected.append((token, wi))
+                if len(collected) >= max_items:
+                    break
+            pag = data.get("pagination", {})
+            if not pag.get("has_next_page"):
+                s["done"] = True
+            else:
+                s["cursor"] = pag.get("data")
+            time.sleep(REQUEST_PAUSE)
+    return collected
 
 
 def fetch_detail(session, token):
@@ -225,7 +296,6 @@ def fetch_detail(session, token):
 # Detail parsing
 # --------------------------------------------------------------------------- #
 def find_feature_modal(obj):
-    """Return the 'Features & Amenities' modal widget_list, searching anywhere."""
     if isinstance(obj, dict):
         mp = obj.get("modal_page")
         if isinstance(mp, dict) and mp.get("title") == FEATURE_MODAL_TITLE and mp.get("widget_list"):
@@ -253,11 +323,8 @@ def collect_widgets(detail):
 
 
 def parse_detail(detail, token, web_info):
-    specs = {}            # Persian title -> raw value (key/value rows)
-    feature_vals = {}      # english header -> value/Yes/No (icon rows)
-    extras = {}            # unmapped persian title -> value
-    description = None
-    property_type = None
+    specs, feature_vals, extras = {}, {}, {}
+    description, property_type = None, None
 
     for w in collect_widgets(detail):
         wt = w.get("widget_type")
@@ -290,13 +357,13 @@ def parse_detail(detail, token, web_info):
                         feature_vals[header] = val
                 else:
                     base = title
-                    for w in NEG_WORDS + ("دارد",):
-                        if base.endswith(w):
-                            base = base[: -len(w)].strip()
+                    for wd in NEG_WORDS + ("دارد",):
+                        if base.endswith(wd):
+                            base = base[: -len(wd)].strip()
                     extras[PERSIAN_FEATURE_MAP.get(base, base)] = yes_no(title)
 
         elif wt == "DESCRIPTION_ROW":
-            if description is None:      # first description row is the listing body
+            if description is None:
                 description = clean_text(d.get("text"))
 
         elif wt == "BREADCRUMB":
@@ -341,8 +408,45 @@ def parse_detail(detail, token, web_info):
             extras[fa_title] = clean_text(fa_to_en(raw))
 
     row.update(feature_vals)
+    # Persian price-in-words columns
+    for num_col, word_col in PRICE_WORD_COLS.items():
+        row[word_col] = price_words(row.get(num_col))
     row["_extras"] = extras
     return row
+
+
+# --------------------------------------------------------------------------- #
+# Sorting
+# --------------------------------------------------------------------------- #
+def sort_rows(rows, sort_arg, order):
+    if not sort_arg:
+        return rows
+    cols = []
+    for key in sort_arg.split(","):
+        key = key.strip().lower()
+        col = SORT_KEYS.get(key)
+        if col:
+            cols.append(col)
+        else:
+            print(f"  (ignoring unknown sort key '{key}')", file=sys.stderr)
+    if not cols:
+        return rows
+    desc = (order == "desc")
+
+    def keyfn(r):
+        out = []
+        for c in cols:
+            v = r.get(c)
+            if v is None:
+                out.append((1, 0))                      # None always last
+            elif isinstance(v, (int, float)):
+                out.append((0, -v if desc else v))
+            else:
+                out.append((0, v))
+        return out
+
+    rows.sort(key=keyfn)
+    return rows
 
 
 # --------------------------------------------------------------------------- #
@@ -376,39 +480,58 @@ def write_excel(rows, path):
         merged.update(r.get("_extras", {}))
         ws.append([merged.get(h) for h in headers])
 
+    # Interactive sort/filter dropdowns on every column.
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{len(rows) + 1}"
+
     for c, h in enumerate(headers, 1):
         width = 14
-        if h in ("Title", "Description", "URL"):
+        if h in ("Title", "Description", "URL", "Total price (words)", "Price per m2 (words)"):
             width = 50
         elif h in ("Neighborhood", "Property type", "Floor", "Deed type",
                    "Heating", "Cooling", "Occupancy", "Hot water", "Facade"):
             width = 18
         ws.column_dimensions[get_column_letter(c)].width = width
 
-    wb.save(path)
-    return headers
+    try:
+        wb.save(path)
+    except PermissionError:
+        # Target is locked (usually open in Excel) — save to a timestamped fallback
+        # instead of losing the whole scrape.
+        import os
+        base, ext = os.path.splitext(path)
+        path = f"{base}_{datetime.now():%H%M%S}{ext}"
+        wb.save(path)
+        print(f"  (target was locked/open; saved to {path} instead)", file=sys.stderr)
+    return headers, path
 
 
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 def main():
-    ap = argparse.ArgumentParser(description="Scrape Karaj residential-for-sale listings from Divar.")
+    ap = argparse.ArgumentParser(description="Scrape Karaj house listings (apartments + residential villas) from Divar.")
     ap.add_argument("--max", type=int, default=500, help="max listings to collect (default 500)")
     ap.add_argument("--all", action="store_true", help="collect everything Divar will paginate")
+    ap.add_argument("--sort", default="price", help="sort key(s), comma-separated: " + ", ".join(sorted(set(SORT_KEYS))))
+    ap.add_argument("--order", choices=["asc", "desc"], default="desc", help="sort direction (default desc)")
     ap.add_argument("--out", default=None, help="output .xlsx path")
     args = ap.parse_args()
+
+    if _fa_words is None:
+        print("WARNING: num2fawords not installed; price-in-words columns will be blank.\n"
+              "  Install with:  py -3 -m pip install num2fawords", file=sys.stderr)
 
     max_items = 10**9 if args.all else args.max
     out = args.out or f"karaj_houses_{datetime.now():%Y-%m-%d}.xlsx"
 
     session = requests.Session()
+    print(f"Collecting up to {'ALL' if args.all else max_items} Karaj houses "
+          f"(apartments + residential villas, excluding garden-villas & land)...")
+
+    tokens = collect_tokens(session, max_items)
+    print(f"Found {len(tokens)} listings after filtering. Fetching details...")
+
     rows = []
-    print(f"Collecting up to {'ALL' if args.all else max_items} Karaj listings...")
-
-    tokens = list(iter_list_items(session, max_items))
-    print(f"Found {len(tokens)} listings. Fetching details...")
-
     for i, (token, web_info) in enumerate(tokens, 1):
         try:
             detail = fetch_detail(session, token)
@@ -423,8 +546,20 @@ def main():
         print("No listings collected.", file=sys.stderr)
         sys.exit(1)
 
-    headers = write_excel(rows, out)
-    print(f"\nSaved {len(rows)} listings -> {out}")
+    # Drop spam/placeholder prices (keep negotiable rows with no price).
+    before = len(rows)
+    rows = [r for r in rows
+            if r.get("Total price (Toman)") is None
+            or MIN_PRICE <= r["Total price (Toman)"] <= MAX_PRICE]
+    if before != len(rows):
+        print(f"Dropped {before - len(rows)} listings with spam/placeholder prices.")
+
+    types = Counter(r.get("Property type") for r in rows)
+    print("Mix:", dict(types))
+
+    rows = sort_rows(rows, args.sort, args.order)
+    headers, out = write_excel(rows, out)
+    print(f"\nSaved {len(rows)} houses -> {out}  (sorted by {args.sort} {args.order})")
     print(f"Columns ({len(headers)}): {', '.join(headers)}")
 
 

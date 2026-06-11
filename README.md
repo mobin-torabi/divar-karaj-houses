@@ -1,8 +1,9 @@
 # Divar Karaj Houses Scraper
 
-Collects **residential-for-sale** listings (apartments, villas/houses, and land) in
+Collects **house-for-sale** listings — apartments and **residential** villa-houses — in
 **Karaj** from [Divar](https://divar.ir) and writes one house per row to an Excel
-file, capturing as many attributes as Divar exposes per listing.
+file, capturing as many attributes as Divar exposes per listing. Garden-villas
+(باغ‌ویلا) and bare land are excluded.
 
 ## What it captures
 
@@ -12,12 +13,12 @@ Per listing (one row):
 |-------|-------|
 | Title | Listing headline |
 | Neighborhood | محله |
-| Property type | Apartment / Villa-House / Land |
+| Property type | Apartment / Villa-House |
 | Area (m²) / Land area (m²) | متراژ / متراژ زمین |
 | Year built | ساخت (Persian/solar year) |
 | Rooms | اتاق |
-| Total price (Toman) | قیمت کل / قیمت ملک |
-| Price per m² (Toman) | قیمت هر متر |
+| Total price (Toman) + **(words)** | قیمت کل, plus a Persian words column (e.g. «چهار میلیارد و نهصد میلیون تومان») |
+| Price per m² (Toman) + **(words)** | قیمت هر متر, plus a Persian words column |
 | Floor, Floor no, Total floors, Units per floor | parsed from "۳ از ۵" + building spec rows |
 | Elevator / Parking / Storage / Balcony | Yes / No |
 | Parking count, Toilets count, Bathrooms count | numeric |
@@ -33,13 +34,24 @@ modal**, which the scraper opens and parses. Not every seller fills every field,
 sparse columns are normal — the scraper captures whatever each listing exposes, and
 adds any unmapped spec as an extra column automatically.
 
+## What's included / excluded
+
+- ✅ **Apartments** (`apartment-sell`) — آپارتمان، پنت‌هاوس، برج
+- ✅ **Residential villa-houses** (`house-villa-sell`) — خانه/ویلای مسکونی in the city
+- ❌ **Garden-villas** (باغ‌ویلا) — filtered out by title/neighborhood signals, because
+  Divar has no structured field separating them from residential villas. The keyword
+  and zone lists (`GARDEN_KEYWORDS`, `GARDEN_ZONES`) are at the top of the script and
+  easy to tune.
+- ❌ **Bare land / old buildings** (`plot-old`) — not fetched.
+
 ## How it works
 
 - **List API** — `POST https://api.divar.ir/v8/postlist/w/search` with
-  `city_ids:["2"]` (Karaj) and category `residential-sell`, paginated via the
-  response's `pagination.data`.
+  `city_ids:["2"]` (Karaj) and categories `apartment-sell` + `house-villa-sell`,
+  paginated via the response's `pagination.data`. The garden-villa filter runs on the
+  list response (title + neighborhood) **before** fetching details, so it's cheap.
 - **Detail API** — `GET https://api.divar.ir/v8/posts-v2/web/{token}` for the full
-  spec table of each listing.
+  spec table, including the "ویژگی‌ها و امکانات" modal.
 
 No login or API key is required — these are Divar's public web endpoints. A 1-second
 pause between requests keeps the load polite.
@@ -53,11 +65,29 @@ py -3 -m pip install -r requirements.txt
 ## Usage
 
 ```powershell
-py -3 divar_karaj_scraper.py                 # default: ~500 listings
-py -3 divar_karaj_scraper.py --max 100       # custom cap
-py -3 divar_karaj_scraper.py --all           # everything Divar will paginate
+py -3 divar_karaj_scraper.py                      # ~500 houses, sorted by price desc
+py -3 divar_karaj_scraper.py --max 100            # custom cap
+py -3 divar_karaj_scraper.py --all                # everything Divar will paginate
+py -3 divar_karaj_scraper.py --sort area --order asc
+py -3 divar_karaj_scraper.py --sort type,price    # multi-key sort
 py -3 divar_karaj_scraper.py --out houses.xlsx
 ```
+
+**Sorting** — `--sort` accepts one or more comma-separated keys and `--order asc|desc`:
+
+| key | sorts by |
+|-----|----------|
+| `price` | Total price |
+| `ppm` | Price per m² |
+| `area` | Area |
+| `year` | Year built |
+| `rooms` | Rooms |
+| `type` | Property type |
+| `neighborhood` | Neighborhood |
+| `floor` | Floor number |
+
+You can also just **open the `.xlsx` and click the filter arrow on any column header**
+to sort/filter interactively in Excel — the sheet ships with AutoFilter enabled.
 
 Output defaults to `karaj_houses_YYYY-MM-DD.xlsx` in the current folder. The sheet
 is right-to-left with a frozen, styled header row.
