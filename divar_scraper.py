@@ -37,6 +37,70 @@ try:
 except Exception:
     pass
 
+# --- Right-to-left console rendering --------------------------------------- #
+# The legacy Windows console (conhost, used by .bat) does not reorder RTL text, so
+# Persian shows up reversed (تهران -> نارهت). Windows Terminal (sets WT_SESSION) does
+# handle it. When the console can't, route output through arabic-reshaper +
+# python-bidi so Persian reads correctly. Override with env DIVAR_BIDI=0 / 1.
+_AR_RE = re.compile(r"[؀-ۿﭐ-﷿ﹰ-﻿]")
+
+
+def _bidi_enabled():
+    pref = os.environ.get("DIVAR_BIDI")
+    if pref == "0":
+        return False
+    if pref == "1":
+        return True
+    return os.name == "nt" and not os.environ.get("WT_SESSION")
+
+
+def _install_bidi_console():
+    if not _bidi_enabled():
+        return
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+    except Exception:
+        return
+
+    def fix(text):
+        if not text or not _AR_RE.search(text):
+            return text
+        return "\n".join(
+            get_display(arabic_reshaper.reshape(ln)) if ln and _AR_RE.search(ln) else ln
+            for ln in text.split("\n"))
+
+    class _BidiOut:
+        def __init__(self, stream):
+            self._s = stream
+
+        def write(self, text):
+            return self._s.write(fix(text))
+
+        def flush(self):
+            self._s.flush()
+
+        def __getattr__(self, name):
+            return getattr(self._s, name)
+
+    sys.stdout = _BidiOut(sys.stdout)
+    sys.stderr = _BidiOut(sys.stderr)
+
+
+_install_bidi_console()
+
+
+def ask(prompt=""):
+    """input(), but route the prompt through our (possibly BiDi-fixing) stdout.
+
+    CPython's input() writes its prompt to the raw fd, bypassing the wrapper, so we
+    print the prompt ourselves first."""
+    if prompt:
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+    return input()
+
+
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -349,7 +413,7 @@ def prompt_count():
         label = f"{n}" + ("  (maximum)" if n == MAX_LISTINGS else "")
         print(f"   {i}) {label}")
     while True:
-        raw = input(f"Choose 1-{len(COUNT_OPTIONS)} [default {len(COUNT_OPTIONS)}]: ").strip().strip("﻿​")
+        raw = ask(f"Choose 1-{len(COUNT_OPTIONS)} [default {len(COUNT_OPTIONS)}]: ").strip().strip("﻿​")
         if raw == "":
             return MAX_LISTINGS
         if raw.isdigit():
@@ -369,7 +433,7 @@ def choose_city(session, query):
     while True:
         if not query:
             try:
-                query = input("\nEnter the city (English slug or Persian name, "
+                query = ask("\nEnter the city (English slug or Persian name, "
                               "e.g.  karaj  /  تهران ): ")
             except EOFError:
                 print("No city provided.", file=sys.stderr)
@@ -389,7 +453,7 @@ def choose_city(session, query):
         print(f"  Multiple matches for '{query}':")
         for i, c in enumerate(matches, 1):
             print(f"    {i:>2}. {c['name']}  ({c['slug']})")
-        sel = input("  Pick a number (or type a more specific name): ").strip()
+        sel = ask("  Pick a number (or type a more specific name): ").strip()
         if sel.isdigit() and 1 <= int(sel) <= len(matches):
             c = matches[int(sel) - 1]
             print(f"  -> {c['name']} ({c['slug']})")
@@ -463,7 +527,7 @@ def _pick_districts(matches, district_query):
     for i, d in enumerate(matches, 1):
         print(f"    {i:>2}. {d['name']}")
     print("     a. ALL of the above")
-    sel = input("  Pick number(s) (e.g. 1 or 1,3) or 'a' for all [a]: ").strip().lower()
+    sel = ask("  Pick number(s) (e.g. 1 or 1,3) or 'a' for all [a]: ").strip().lower()
     if sel in ("", "a", "all"):
         return matches
     chosen = []
@@ -556,7 +620,7 @@ def resolve_location(session, query):
     while city is None:
         if not query:
             try:
-                query = input("\nWhere? (city, optionally an area and/or a direction — e.g.  "
+                query = ask("\nWhere? (city, optionally an area and/or a direction — e.g.  "
                               "tehran  /  غرب تهران  /  karaj gohardasht ): ")
             except EOFError:
                 print("No location provided.", file=sys.stderr)
@@ -572,7 +636,7 @@ def resolve_location(session, query):
                 print(f"  Multiple cities match '{query}':")
                 for i, c in enumerate(cand, 1):
                     print(f"    {i:>2}. {c['name']}  ({c['slug']})")
-                sel = input("  Pick a number: ").strip()
+                sel = ask("  Pick a number: ").strip()
                 if sel.isdigit() and 1 <= int(sel) <= len(cand):
                     city, remainder = cand[int(sel) - 1], ""
             if city is None:
@@ -582,7 +646,7 @@ def resolve_location(session, query):
 
     area_text = remainder
     if interactive and not area_text:
-        area_text = input(f"  Narrow within {city['name']}? (Enter = whole city, or an area "
+        area_text = ask(f"  Narrow within {city['name']}? (Enter = whole city, or an area "
                           f"and/or direction — e.g. 'گوهردشت', 'north', 'west tehranpars'): "
                           ).strip().strip("﻿​‎‏")
     if not area_text:
@@ -631,7 +695,7 @@ def resolve_location(session, query):
         print(f"  No area matching '{area_text}' in {city['name']}.")
         if not interactive:
             return city, None, None
-        area_text = input("  Try another area, or press Enter for the whole city: ").strip().strip("﻿​‎‏")
+        area_text = ask("  Try another area, or press Enter for the whole city: ").strip().strip("﻿​‎‏")
         if not area_text:
             return city, None, None
 
@@ -1022,7 +1086,7 @@ def main():
     # 3) Optional free-form filters
     filter_text = args.filter
     if interactive and filter_text is None:
-        filter_text = input("\nAny filters? (e.g. 'price under 5 billion, area 100-150 m2, "
+        filter_text = ask("\nAny filters? (e.g. 'price under 5 billion, area 100-150 m2, "
                             "2 rooms, با پارکینگ' — or Enter to skip): ").strip().strip("﻿​‎‏")
     descs, preds = parse_filters(filter_text or "")
     if filter_text and not descs:

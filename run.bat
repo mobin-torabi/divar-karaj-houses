@@ -45,17 +45,13 @@ if not exist ".venv\Scripts\python.exe" (
 set "VPY=.venv\Scripts\python.exe"
 
 REM --- 3) Install dependencies (first run only) -------------------------------
-if not exist ".venv\.deps_ok" (
-  echo Installing dependencies ^(first run only, needs internet^)...
-  "%VPY%" -m pip install --upgrade pip
-  "%VPY%" -m pip install -r requirements.txt
-  if errorlevel 1 (
-    echo(
-    echo Could not install dependencies. Check your internet connection and retry.
-    pause
-    exit /b 1
-  )
-  echo ok>".venv\.deps_ok"
+echo Checking dependencies ^(first run downloads them; needs internet^)...
+"%VPY%" -m pip install -q --disable-pip-version-check -r requirements.txt
+if errorlevel 1 (
+  echo(
+  echo Could not install dependencies. Check your internet connection and retry.
+  pause
+  exit /b 1
 )
 
 REM --- 4) Run the scraper (it asks which city, then scrapes) ------------------

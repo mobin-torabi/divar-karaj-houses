@@ -29,13 +29,9 @@ if [ ! -x ".venv/bin/python" ]; then
 fi
 VPY=".venv/bin/python"
 
-# 3) Dependencies (first run only)
-if [ ! -f ".venv/.deps_ok" ]; then
-  echo "Installing dependencies (first run only, needs internet)..."
-  "$VPY" -m pip install --upgrade pip >/dev/null
-  "$VPY" -m pip install -r requirements.txt
-  touch ".venv/.deps_ok"
-fi
+# 3) Dependencies (installs on first run; fast when already satisfied)
+echo "Checking dependencies (first run downloads them; needs internet)..."
+"$VPY" -m pip install -q --disable-pip-version-check -r requirements.txt
 
 # 4) Run (it asks which city, then scrapes)
 export PYTHONIOENCODING=utf-8
