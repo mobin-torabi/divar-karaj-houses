@@ -31,6 +31,7 @@ import requests
 try:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
+    sys.stdin.reconfigure(encoding="utf-8")
 except Exception:
     pass
 
@@ -46,11 +47,13 @@ except ImportError:
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
-CITY_ID = "2"                       # Karaj
+# City is chosen at runtime (via --city or an interactive prompt).
+KARAJ_SLUG = "karaj"                # the garden-villa zone list below is Karaj-specific
 # Residential dwellings only: apartments + houses/villas. Garden-villas are
 # filtered out below; bare land (plot-old) is not fetched at all.
 CATEGORIES = ["house-villa-sell", "apartment-sell"]
 APARTMENT_CATEGORY = "apartment-sell"   # never garden-filtered
+CITIES_URL = "https://api.divar.ir/v8/places/cities"
 LIST_URL = "https://api.divar.ir/v8/postlist/w/search"
 DETAIL_URL = "https://api.divar.ir/v8/posts-v2/web/{token}"
 POST_URL = "https://divar.ir/v/{token}"
@@ -208,15 +211,18 @@ def yes_no(title):
 
 
 def _norm(s):
-    return re.sub(r"[\s‌‎‏]", "", s or "")
+    return re.sub(r"[\s‌‎‏﻿​]", "", s or "")
 
 
-def is_garden_villa(title, district):
-    """True if a house-villa listing looks like a garden-villa / orchard (to exclude)."""
+def is_garden_villa(title, district, apply_zones=True):
+    """True if a house-villa listing looks like a garden-villa / orchard (to exclude).
+
+    Keyword/orchard signals are universal; the place-name zone list is Karaj-specific
+    and only applied when apply_zones is True (i.e. city == Karaj)."""
     t = _norm(title) + " " + _norm(district)
     if any(kw in t for kw in GARDEN_KEYWORDS):
         return True
-    if any(_norm(z) in t for z in GARDEN_ZONES):
+    if apply_zones and any(_norm(z) in t for z in GARDEN_ZONES):
         return True
     if GARDEN_BARE.search(t):
         return True
@@ -239,9 +245,9 @@ def _request(session, method, url, **kw):
     raise last
 
 
-def fetch_list_page(session, category, pagination_data=None):
+def fetch_list_page(session, city_id, category, pagination_data=None):
     body = {
-        "city_ids": [CITY_ID],
+        "city_ids": [str(city_id)],
         "search_data": {"form_data": {"data": {"category": {"str": {"value": category}}}}},
     }
     if pagination_data:
@@ -249,7 +255,7 @@ def fetch_list_page(session, category, pagination_data=None):
     return _request(session, "POST", LIST_URL, headers=HEADERS, data=json.dumps(body)).json()
 
 
-def collect_tokens(session, max_items):
+def collect_tokens(session, city_id, max_items, apply_zones=True):
     """Collect (token, web_info) across categories, interleaving pages so both
     apartments and residential villas are represented. Garden-villas are filtered
     out (on title/neighborhood) before any detail fetch."""
@@ -263,7 +269,7 @@ def collect_tokens(session, max_items):
             s = state[category]
             if s["done"] or len(collected) >= max_items:
                 continue
-            data = fetch_list_page(session, category, s["cursor"])
+            data = fetch_list_page(session, city_id, category, s["cursor"])
             rows = [w for w in data.get("list_widgets", []) if w.get("widget_type") == "POST_ROW"]
             for w in rows:
                 payload = w["data"].get("action", {}).get("payload", {})
@@ -272,7 +278,7 @@ def collect_tokens(session, max_items):
                     continue
                 wi = payload.get("web_info", {})
                 if category != APARTMENT_CATEGORY and is_garden_villa(
-                        wi.get("title", ""), wi.get("district_persian", "")):
+                        wi.get("title", ""), wi.get("district_persian", ""), apply_zones):
                     continue
                 seen.add(token)
                 collected.append((token, wi))
@@ -290,6 +296,63 @@ def collect_tokens(session, max_items):
 def fetch_detail(session, token):
     return _request(session, "GET", DETAIL_URL.format(token=token),
                     headers={"User-Agent": HEADERS["User-Agent"]}).json()
+
+
+# --------------------------------------------------------------------------- #
+# City selection
+# --------------------------------------------------------------------------- #
+def fetch_cities(session):
+    data = _request(session, "GET", CITIES_URL,
+                    headers={"User-Agent": HEADERS["User-Agent"]}).json()
+    return data.get("cities", [])
+
+
+def match_cities(query, cities):
+    """Match a user query (English slug or Persian name) against the city list."""
+    q = query.strip().lower()
+    qn = _norm(query)
+    if not q:
+        return []
+    exact = [c for c in cities
+             if c.get("slug", "").lower() == q or _norm(c.get("name", "")) == qn]
+    if exact:
+        return exact
+    return [c for c in cities
+            if q in c.get("slug", "").lower() or (qn and qn in _norm(c.get("name", "")))]
+
+
+def choose_city(session, query):
+    """Resolve a city interactively. Returns the chosen city dict."""
+    cities = fetch_cities(session)
+    while True:
+        if not query:
+            try:
+                query = input("\nEnter the city (English slug or Persian name, "
+                              "e.g.  karaj  /  تهران ): ")
+            except EOFError:
+                print("No city provided.", file=sys.stderr)
+                sys.exit(1)
+        query = query.strip().strip("﻿​‎‏").strip()
+        matches = match_cities(query, cities)
+        if not matches:
+            print(f"  No city found matching '{query}'. "
+                  f"Try the English slug, e.g. tehran, karaj, mashhad, shiraz, isfahan.")
+            query = None
+            continue
+        if len(matches) == 1:
+            c = matches[0]
+            print(f"  -> {c['name']} ({c['slug']})")
+            return c
+        matches = matches[:20]
+        print(f"  Multiple matches for '{query}':")
+        for i, c in enumerate(matches, 1):
+            print(f"    {i:>2}. {c['name']}  ({c['slug']})")
+        sel = input("  Pick a number (or type a more specific name): ").strip()
+        if sel.isdigit() and 1 <= int(sel) <= len(matches):
+            c = matches[int(sel) - 1]
+            print(f"  -> {c['name']} ({c['slug']})")
+            return c
+        query = sel or None
 
 
 # --------------------------------------------------------------------------- #
@@ -509,26 +572,45 @@ def write_excel(rows, path):
 # Main
 # --------------------------------------------------------------------------- #
 def main():
-    ap = argparse.ArgumentParser(description="Scrape Karaj house listings (apartments + residential villas) from Divar.")
+    ap = argparse.ArgumentParser(description="Scrape house listings (apartments + residential villas) from Divar, for any Iranian city.")
+    ap.add_argument("--city", default=None, help="city slug or Persian name (e.g. tehran, کرج). If omitted, you'll be prompted.")
     ap.add_argument("--max", type=int, default=500, help="max listings to collect (default 500)")
     ap.add_argument("--all", action="store_true", help="collect everything Divar will paginate")
     ap.add_argument("--sort", default="price", help="sort key(s), comma-separated: " + ", ".join(sorted(set(SORT_KEYS))))
     ap.add_argument("--order", choices=["asc", "desc"], default="desc", help="sort direction (default desc)")
-    ap.add_argument("--out", default=None, help="output .xlsx path")
+    ap.add_argument("--out", default=None, help="output .xlsx path (default '<City> - <date>.xlsx')")
     args = ap.parse_args()
 
     if _fa_words is None:
         print("WARNING: num2fawords not installed; price-in-words columns will be blank.\n"
-              "  Install with:  py -3 -m pip install num2fawords", file=sys.stderr)
-
-    max_items = 10**9 if args.all else args.max
-    out = args.out or f"karaj_houses_{datetime.now():%Y-%m-%d}.xlsx"
+              "  Install with:  pip install num2fawords", file=sys.stderr)
 
     session = requests.Session()
-    print(f"Collecting up to {'ALL' if args.all else max_items} Karaj houses "
-          f"(apartments + residential villas, excluding garden-villas & land)...")
 
-    tokens = collect_tokens(session, max_items)
+    # 1) Which city?
+    city = choose_city(session, args.city)
+    city_id = str(city["id"])
+    apply_zones = (city["slug"] == KARAJ_SLUG)
+
+    # 2) How many? (prompt only in interactive mode)
+    interactive = args.city is None
+    if interactive and not args.all:
+        raw = input("How many listings to fetch? [Enter for 500, or a number, or 'all']: ").strip().strip("﻿​").lower()
+        if raw == "all":
+            max_items = 10**9
+        elif raw.isdigit() and int(raw) > 0:
+            max_items = int(raw)
+        else:
+            max_items = 500
+    else:
+        max_items = 10**9 if args.all else args.max
+
+    out = args.out or f"{city['slug'].title()} - {datetime.now():%Y-%m-%d}.xlsx"
+
+    print(f"\nCollecting up to {'ALL' if max_items >= 10**9 else max_items} houses in "
+          f"{city['name']} (apartments + residential villas, excluding garden-villas & land)...")
+
+    tokens = collect_tokens(session, city_id, max_items, apply_zones)
     print(f"Found {len(tokens)} listings after filtering. Fetching details...")
 
     rows = []

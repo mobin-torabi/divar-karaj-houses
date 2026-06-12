@@ -1,9 +1,13 @@
-# Divar Karaj Houses Scraper
+# Divar House Scraper
 
-Collects **house-for-sale** listings — apartments and **residential** villa-houses — in
-**Karaj** from [Divar](https://divar.ir) and writes one house per row to an Excel
-file, capturing as many attributes as Divar exposes per listing. Garden-villas
+Collects **house-for-sale** listings — apartments and **residential** villa-houses — for
+**any Iranian city** on [Divar](https://divar.ir) and writes one house per row to an
+Excel file, capturing as many attributes as Divar exposes per listing. Garden-villas
 (باغ‌ویلا) and bare land are excluded.
+
+**Just want to run it?** Double-click **`run.bat`** (Windows) — it installs everything it
+needs the first time, then asks which city and produces `<City> - <date>.xlsx`. See
+[Quick start](#quick-start--portable).
 
 ## What it captures
 
@@ -40,37 +44,53 @@ adds any unmapped spec as an extra column automatically.
 - ✅ **Residential villa-houses** (`house-villa-sell`) — خانه/ویلای مسکونی in the city
 - ❌ **Garden-villas** (باغ‌ویلا) — filtered out by title/neighborhood signals, because
   Divar has no structured field separating them from residential villas. The keyword
-  and zone lists (`GARDEN_KEYWORDS`, `GARDEN_ZONES`) are at the top of the script and
-  easy to tune.
+  list (`GARDEN_KEYWORDS`) applies everywhere; the place-name `GARDEN_ZONES` list is
+  Karaj-specific and only applied when the chosen city is Karaj. Both are at the top of
+  the script and easy to tune.
 - ❌ **Bare land / old buildings** (`plot-old`) — not fetched.
 
 ## How it works
 
-- **List API** — `POST https://api.divar.ir/v8/postlist/w/search` with
-  `city_ids:["2"]` (Karaj) and categories `apartment-sell` + `house-villa-sell`,
-  paginated via the response's `pagination.data`. The garden-villa filter runs on the
-  list response (title + neighborhood) **before** fetching details, so it's cheap.
+- **City lookup** — `GET https://api.divar.ir/v8/places/cities`; your input (English slug
+  or Persian name) is matched to a `city_id` (e.g. Karaj = `2`, Tehran = `1`).
+- **List API** — `POST https://api.divar.ir/v8/postlist/w/search` with the chosen
+  `city_ids` and categories `apartment-sell` + `house-villa-sell`, paginated via the
+  response's `pagination.data`. The garden-villa filter runs on the list response
+  (title + neighborhood) **before** fetching details, so it's cheap.
 - **Detail API** — `GET https://api.divar.ir/v8/posts-v2/web/{token}` for the full
   spec table, including the "ویژگی‌ها و امکانات" modal.
 
 No login or API key is required — these are Divar's public web endpoints. A 1-second
 pause between requests keeps the load polite.
 
-## Setup
+## Quick start (portable)
 
-```powershell
-py -3 -m pip install -r requirements.txt
+No setup needed — the launcher bootstraps Python and all dependencies itself:
+
+- **Windows:** double-click **`run.bat`**
+- **macOS / Linux:** `./run.sh`
+
+On first run it locates Python (and on Windows, offers to install it via `winget` if
+missing), creates a local `.venv`, installs the dependencies, then asks:
+
+```
+Enter the city (English slug or Persian name, e.g.  karaj  /  تهران ):
+How many listings to fetch? [Enter for 500, or a number, or 'all']:
 ```
 
-## Usage
+It then writes `<City> - <date>.xlsx` (e.g. `Tehran - 2026-06-12.xlsx`) into this folder.
+Later runs reuse the `.venv` and start instantly.
+
+## Advanced usage (command line)
 
 ```powershell
-py -3 divar_karaj_scraper.py                      # ~500 houses, sorted by price desc
-py -3 divar_karaj_scraper.py --max 100            # custom cap
-py -3 divar_karaj_scraper.py --all                # everything Divar will paginate
-py -3 divar_karaj_scraper.py --sort area --order asc
-py -3 divar_karaj_scraper.py --sort type,price    # multi-key sort
-py -3 divar_karaj_scraper.py --out houses.xlsx
+py -3 divar_scraper.py                          # interactive (asks for city)
+py -3 divar_scraper.py --city tehran            # skip the prompt
+py -3 divar_scraper.py --city کرج --max 100
+py -3 divar_scraper.py --city shiraz --all      # everything Divar will paginate
+py -3 divar_scraper.py --city isfahan --sort area --order asc
+py -3 divar_scraper.py --city mashhad --sort type,price
+py -3 divar_scraper.py --city karaj --out houses.xlsx
 ```
 
 **Sorting** — `--sort` accepts one or more comma-separated keys and `--order asc|desc`:
@@ -89,8 +109,9 @@ py -3 divar_karaj_scraper.py --out houses.xlsx
 You can also just **open the `.xlsx` and click the filter arrow on any column header**
 to sort/filter interactively in Excel — the sheet ships with AutoFilter enabled.
 
-Output defaults to `karaj_houses_YYYY-MM-DD.xlsx` in the current folder. The sheet
-is right-to-left with a frozen, styled header row.
+Output defaults to `<City> - YYYY-MM-DD.xlsx` in the current folder. The sheet is
+right-to-left with a frozen, styled header row. If the target file is open in Excel, the
+scraper saves to a timestamped copy instead of failing.
 
 ## Notes
 

@@ -1,40 +1,50 @@
 ---
 name: scrape-divar-karaj
-description: Scrape Divar house-for-sale listings in Karaj (apartments + residential villas, excluding garden-villas & land) and save one house per row to Excel with full attributes, Persian price-in-words, and sorting. Use when the user wants to collect/refresh Karaj house prices and options from Divar, or troubleshoot this scraper.
+description: Scrape Divar house-for-sale listings for any Iranian city (apartments + residential villas, excluding garden-villas & land) and save one house per row to Excel with full attributes, Persian price-in-words, and sorting. Use when the user wants to collect/refresh house prices and options from Divar for a city, or troubleshoot this scraper.
 ---
 
-# Scrape Divar Karaj Houses
+# Scrape Divar Houses (any city)
 
-Collects house-for-sale listings in Karaj (apartments + residential villa-houses) from
-Divar's public API and writes one house per row to an `.xlsx`. Garden-villas (باغ‌ویلا)
-and bare land are excluded.
+Collects house-for-sale listings (apartments + residential villa-houses) for any Iranian
+city from Divar's public API and writes one house per row to an `.xlsx`. Garden-villas
+(باغ‌ویلا) and bare land are excluded.
 
 ## Run it
 
+Easiest — the portable launcher bootstraps Python + deps, then prompts for the city:
+
 ```powershell
 cd "D:\Mobin\Automation Programs\Divar Karaj Houses"
-py -3 -m pip install -r requirements.txt   # first time only (requests, openpyxl, num2fawords)
-$env:PYTHONIOENCODING="utf-8"               # so Persian prints cleanly on Windows
-py -3 divar_karaj_scraper.py --max 500 --sort price --order desc --out "karaj_houses_$(Get-Date -Format yyyy-MM-dd).xlsx"
+.\run.bat          # Windows (run.sh on macOS/Linux)
 ```
 
+Or drive it directly:
+
+```powershell
+$env:PYTHONIOENCODING="utf-8"               # so Persian prints cleanly on Windows
+py -3 divar_scraper.py --city tehran --max 500 --sort price --order desc
+```
+
+- No `--city` ⇒ interactive prompt (English slug or Persian name). Output is
+  `<City> - <date>.xlsx` (e.g. `Tehran - 2026-06-12.xlsx`).
 - `--max N` caps the number of houses (default 500); `--all` paginates everything.
 - `--sort KEY[,KEY2]` keys: price, ppm, area, year, rooms, type, neighborhood, floor.
 - `--order asc|desc` (default desc). The sheet also ships with Excel AutoFilter, so the
   user can re-sort/filter by any column inside Excel.
-- Output defaults to `karaj_houses_YYYY-MM-DD.xlsx`.
 
 ## How it works (for troubleshooting)
 
-- **City:** Karaj = id `2` (from `GET https://api.divar.ir/v8/places/cities`).
+- **City lookup:** `GET https://api.divar.ir/v8/places/cities` → match the user's slug or
+  Persian name to a `city_id` (Karaj=2, Tehran=1, Mashhad=3, …). `--city` or the prompt.
 - **Categories:** `apartment-sell` + `house-villa-sell` (NOT `residential-sell`, which
   also pulls land). `plot-old` (land/کلنگی) is intentionally skipped.
 - **Garden-villa filter:** runs on the list response (title + neighborhood) before
-  fetching details. Drops listings matching `GARDEN_KEYWORDS` (باغویلا/ویلاباغ/باغچه…),
-  `GARDEN_ZONES` (کردان/سهیلیه/زعفرانیه/تهراندشت/سرخاب…), or `باغ` + a number (orchard).
-  Apartments are never filtered. Tune these lists at the top of the script.
+  fetching details. Drops listings matching `GARDEN_KEYWORDS` (باغویلا/ویلاباغ/باغچه…,
+  applied for every city) or `باغ` + a number (orchard); the place-name `GARDEN_ZONES`
+  list (کردان/سهیلیه/زعفرانیه/تهراندشت/سرخاب…) is Karaj-specific and applied only when
+  the city is Karaj. Apartments are never filtered. Tune these lists at the top of the script.
 - **List:** `POST https://api.divar.ir/v8/postlist/w/search`
-  body `{"city_ids":["2"],"search_data":{"form_data":{"data":{"category":{"str":{"value":"<cat>"}}}}}}`.
+  body `{"city_ids":["<id>"],"search_data":{"form_data":{"data":{"category":{"str":{"value":"<cat>"}}}}}}`.
   Tokens at `list_widgets[].data.action.payload.token`; web_info (title, district) is in
   the same payload. Next page: send back `pagination.data` as `pagination_data`.
 - **Detail:** `GET https://api.divar.ir/v8/posts-v2/web/{token}`. Most specs are in the
