@@ -72,30 +72,58 @@ No setup needed — the launcher bootstraps Python and all dependencies itself:
 - **macOS / Linux:** `./run.sh`
 
 On first run it locates Python (and on Windows, offers to install it via `winget` if
-missing), creates a local `.venv`, installs the dependencies, then asks:
+missing), creates a local `.venv`, installs the dependencies, then asks three things:
 
 ```
-Enter the city (English slug or Persian name, e.g.  karaj  /  تهران ):
+Where? (city, optionally an area — e.g.  tehran  /  غرب تهران  /  karaj gohardasht ):
+Limit to an area within <city>? (Enter = whole city, or type an area):
 How many listings to fetch?
    1) 10
    2) 50
    3) 200
    4) 500  (maximum)
+Any filters? (e.g. 'price under 5 billion, area 100-150 m2, 2 rooms, با پارکینگ' — or Enter to skip):
 ```
 
-It then writes `<City> - <date>.xlsx` (e.g. `Tehran - 2026-06-12.xlsx`) into this folder.
+It then writes the spreadsheet into the **`Results/`** folder as
+`<City>[ - <area>] - <date>.xlsx` (e.g. `Results/Tehran - غرب - 2026-06-12.xlsx`).
 Later runs reuse the `.venv` and start instantly.
+
+### Location is smart
+
+- Type a **city** (`tehran`, `کرج`, `mashhad`) — or a **city + area** in either order
+  (`غرب تهران`, `Tehran West`, `karaj gohardasht`, `کرج گوهردشت`).
+- English compass words (`west/east/north/south`) are translated, so `Tehran West`
+  finds the غرب districts (شهرک غرب، تهرانپارس غربی…) and lets you pick one or all.
+- If an area matches several districts you get a numbered list (pick some, or `a` = all).
+- `فردیس` (Fardis) is its own city on Divar, so it just works as a city.
+
+### Filters are free-form
+
+Type a plain-language description and it extracts what it can (English or Persian):
+
+| You type | Understood |
+|----------|-----------|
+| `price under 5 billion` | price ≤ 5,000,000,000 Toman |
+| `بین ۳ تا ۵ میلیارد` | price 3–5 billion Toman |
+| `area between 100 and 150 m2` | area 100–150 m² |
+| `بالای ۱۲۰ متر` | area ≥ 120 m² |
+| `2 rooms` / `سه خوابه` | rooms 2 / rooms 3 |
+| `built after 1400` / `نوساز` | year ≥ 1400 |
+| `with parking` / `بدون آسانسور` | parking = yes / elevator = no |
+
+Filters are applied to the scraped rows (it prints e.g. *"Filters matched 18 of 200"*).
 
 ## Advanced usage (command line)
 
 ```powershell
-py -3 divar_scraper.py                          # interactive (asks for city)
-py -3 divar_scraper.py --city tehran            # skip the prompt
-py -3 divar_scraper.py --city کرج --max 100
-py -3 divar_scraper.py --city shiraz --all      # everything Divar will paginate
+py -3 divar_scraper.py                                  # fully interactive
+py -3 divar_scraper.py --city tehran                    # skip the prompts
+py -3 divar_scraper.py --city "غرب تهران" --max 200
+py -3 divar_scraper.py --city "karaj gohardasht" --filter "area 90-140, 2 rooms"
+py -3 divar_scraper.py --city shiraz --all              # everything Divar will paginate
 py -3 divar_scraper.py --city isfahan --sort area --order asc
-py -3 divar_scraper.py --city mashhad --sort type,price
-py -3 divar_scraper.py --city karaj --out houses.xlsx
+py -3 divar_scraper.py --city karaj --out myfile.xlsx
 ```
 
 **Sorting** — `--sort` accepts one or more comma-separated keys and `--order asc|desc`:
@@ -114,7 +142,7 @@ py -3 divar_scraper.py --city karaj --out houses.xlsx
 You can also just **open the `.xlsx` and click the filter arrow on any column header**
 to sort/filter interactively in Excel — the sheet ships with AutoFilter enabled.
 
-Output defaults to `<City> - YYYY-MM-DD.xlsx` in the current folder. The sheet is
+Output defaults to `Results/<City>[ - <area>] - YYYY-MM-DD.xlsx`. The sheet is
 right-to-left with a frozen, styled header row. If the target file is open in Excel, the
 scraper saves to a timestamped copy instead of failing.
 

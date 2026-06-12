@@ -1,0 +1,17 @@
+Smart location/district search, free-form filters, Results folder, generic naming
+
+- Location is now smart: type a city or "area city" in either order/language
+  (e.g. "غرب تهران", "Tehran West", "karaj gohardasht"). Cities are matched from
+  /places/cities; areas are matched against /places/cities/{id}/districts and
+  passed as a districts filter. English compass words are translated to Persian;
+  multi-match areas offer pick-one / pick-several / all. Fardis is its own city.
+- Optional free-form filters (parse_filters): price/area/rooms/year ranges plus
+  elevator/parking, in English or Persian (e.g. "price under 5 billion, area
+  100-150 m2, 2 rooms, با پارکینگ"). Applied to scraped rows; echoes what it
+  understood.
+- Results now saved in a Results/ folder as "<City>[ - <area>] - <date>.xlsx".
+- Generic naming: skill renamed scrape-divar-karaj -> scrape-divar-houses, module
+  docstring/sheet title de-Karaj'd. (Functional Karaj garden-zone filter kept.)
+- Docs updated.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>

@@ -1,20 +1,22 @@
 ---
-name: scrape-divar-karaj
-description: Scrape Divar house-for-sale listings for any Iranian city (apartments + residential villas, excluding garden-villas & land) and save one house per row to Excel with full attributes, Persian price-in-words, and sorting. Use when the user wants to collect/refresh house prices and options from Divar for a city, or troubleshoot this scraper.
+name: scrape-divar-houses
+description: Scrape Divar house-for-sale listings for any Iranian city/area (apartments + residential villas, excluding garden-villas & land) and save one house per row to Excel with full attributes, Persian price-in-words, sorting, district filtering, and natural-language filters. Use when the user wants to collect/refresh house prices and options from Divar, or troubleshoot this scraper.
 ---
 
-# Scrape Divar Houses (any city)
+# Scrape Divar Houses (any city / area)
 
 Collects house-for-sale listings (apartments + residential villa-houses) for any Iranian
-city from Divar's public API and writes one house per row to an `.xlsx`. Garden-villas
-(باغ‌ویلا) and bare land are excluded.
+city — optionally narrowed to a district/area — from Divar's public API and writes one
+house per row to an `.xlsx` in the `Results/` folder. Garden-villas (باغ‌ویلا) and bare
+land are excluded. Project folder: `D:\Mobin\Automation Programs\Divar House Scraper`.
 
 ## Run it
 
-Easiest — the portable launcher bootstraps Python + deps, then prompts for the city:
+Easiest — the portable launcher bootstraps Python + deps, then asks where / how many /
+optional filters:
 
 ```powershell
-cd "D:\Mobin\Automation Programs\Divar Karaj Houses"
+cd "D:\Mobin\Automation Programs\Divar House Scraper"
 .\run.bat          # Windows (run.sh on macOS/Linux)
 ```
 
@@ -23,19 +25,27 @@ Or drive it directly:
 ```powershell
 $env:PYTHONIOENCODING="utf-8"               # so Persian prints cleanly on Windows
 py -3 divar_scraper.py --city tehran --max 500 --sort price --order desc
+py -3 divar_scraper.py --city "غرب تهران" --filter "area 100-150, 2 rooms, with parking"
 ```
 
-- No `--city` ⇒ interactive prompt (English slug or Persian name). Output is
-  `<City> - <date>.xlsx` (e.g. `Tehran - 2026-06-12.xlsx`).
-- `--max N` caps the number of houses (default 500); `--all` paginates everything.
+- No `--city` ⇒ interactive prompts (location, count menu, optional filters). Output is
+  `Results/<City>[ - <area>] - <date>.xlsx` (e.g. `Results/Tehran - غرب - 2026-06-12.xlsx`).
+- `--city` accepts a city or "area city" / "city area" (e.g. `"غرب تهران"`, `"karaj gohardasht"`).
+- `--filter "…"` free-form: price/area/rooms/year ranges + elevator/parking (EN or FA).
+- `--max N` caps houses (default 500); interactive menu offers 10/50/200/500.
 - `--sort KEY[,KEY2]` keys: price, ppm, area, year, rooms, type, neighborhood, floor.
-- `--order asc|desc` (default desc). The sheet also ships with Excel AutoFilter, so the
-  user can re-sort/filter by any column inside Excel.
+- `--order asc|desc` (default desc). The sheet also ships with Excel AutoFilter.
 
 ## How it works (for troubleshooting)
 
-- **City lookup:** `GET https://api.divar.ir/v8/places/cities` → match the user's slug or
-  Persian name to a `city_id` (Karaj=2, Tehran=1, Mashhad=3, …). `--city` or the prompt.
+- **Location:** `GET /v8/places/cities` → match slug/Persian name to a `city_id`
+  (Karaj=2, Tehran=1, …). For an area, `GET /v8/places/cities/{id}/districts` → match the
+  remainder (English directions like "west" are translated to غرب) → pass the chosen
+  district ids as `search_data.form_data.data.districts.repeated_string.value`. Note
+  Fardis (فردیس) is its own *city*, not a Karaj district.
+- **Filters:** `parse_filters()` reads a free-form string into row predicates applied
+  after scraping (price/area/rooms/year ranges, elevator/parking). It echoes what it
+  understood; sparse data means a filter can shrink results.
 - **Categories:** `apartment-sell` + `house-villa-sell` (NOT `residential-sell`, which
   also pulls land). `plot-old` (land/کلنگی) is intentionally skipped.
 - **Garden-villa filter:** runs on the list response (title + neighborhood) before

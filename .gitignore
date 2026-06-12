@@ -1,9 +1,10 @@
-# Output spreadsheets
+# Output spreadsheets (results live in Results/, kept out of git)
 *.xlsx
+Results/*
+!Results/.gitkeep
 
-# Test artifacts
-test*.xlsx
-_pagination_test.py
+# Scratch / probe scripts
+_*.py
 
 # Python
 __pycache__/

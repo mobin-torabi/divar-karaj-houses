@@ -1,16 +1,17 @@
 """
-Divar Karaj house scraper (apartments + residential villa-houses).
+Divar house scraper (apartments + residential villa-houses), for any Iranian city.
 
-Collects residential dwelling sale listings in Karaj (city id 2) from Divar's
-public API and writes one house per row to an .xlsx, capturing as many
-attributes as Divar exposes. Garden-villas (باغ‌ویلا) and bare land are excluded.
+Collects residential dwelling sale listings for a chosen city (optionally narrowed
+to a district/area) from Divar's public API and writes one house per row to an .xlsx
+in the Results/ folder, capturing as many attributes as Divar exposes. Garden-villas
+(باغ‌ویلا) and bare land are excluded.
 
 Usage:
-    py -3 divar_karaj_scraper.py                         # ~500 listings, sorted by price desc
-    py -3 divar_karaj_scraper.py --max 100
-    py -3 divar_karaj_scraper.py --all
-    py -3 divar_karaj_scraper.py --sort area --order asc
-    py -3 divar_karaj_scraper.py --sort type,price       # multi-key
+    py -3 divar_scraper.py                                 # fully interactive
+    py -3 divar_scraper.py --city tehran --max 200
+    py -3 divar_scraper.py --city "غرب تهران" --filter "area 100-150, 2 rooms"
+    py -3 divar_scraper.py --city karaj --all
+    py -3 divar_scraper.py --city shiraz --sort area --order asc
 
 Sort keys: price, ppm, area, year, rooms, type, neighborhood, floor
 (You can also just open the .xlsx and use Excel's column filter arrows to
@@ -19,6 +20,7 @@ re-sort by any column interactively.)
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -85,6 +87,10 @@ BAGH_EXEMPT = ["باغستان", "باغفردوس", "باغفیض", "چهارب
 # Interactive "how many?" menu options. 500 is the maximum.
 MAX_LISTINGS = 500
 COUNT_OPTIONS = [10, 50, 200, 500]
+
+# All result spreadsheets go in a "Results" folder next to this script.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+RESULTS_DIR = os.path.join(BASE_DIR, "Results")
 
 # --- Spam price guard ------------------------------------------------------- #
 # Drop listings with absurd total prices (placeholders like 1,000 Toman or
@@ -267,17 +273,17 @@ def _request(session, method, url, **kw):
     raise last
 
 
-def fetch_list_page(session, city_id, category, pagination_data=None):
-    body = {
-        "city_ids": [str(city_id)],
-        "search_data": {"form_data": {"data": {"category": {"str": {"value": category}}}}},
-    }
+def fetch_list_page(session, city_id, category, district_ids=None, pagination_data=None):
+    data = {"category": {"str": {"value": category}}}
+    if district_ids:
+        data["districts"] = {"repeated_string": {"value": [str(d) for d in district_ids]}}
+    body = {"city_ids": [str(city_id)], "search_data": {"form_data": {"data": data}}}
     if pagination_data:
         body["pagination_data"] = pagination_data
     return _request(session, "POST", LIST_URL, headers=HEADERS, data=json.dumps(body)).json()
 
 
-def collect_tokens(session, city_id, max_items, apply_zones=True):
+def collect_tokens(session, city_id, max_items, apply_zones=True, district_ids=None):
     """Collect (token, web_info) across categories, interleaving pages so both
     apartments and residential villas are represented. Garden-villas are filtered
     out (on title/neighborhood) before any detail fetch."""
@@ -291,7 +297,7 @@ def collect_tokens(session, city_id, max_items, apply_zones=True):
             s = state[category]
             if s["done"] or len(collected) >= max_items:
                 continue
-            data = fetch_list_page(session, city_id, category, s["cursor"])
+            data = fetch_list_page(session, city_id, category, district_ids, s["cursor"])
             rows = [w for w in data.get("list_widgets", []) if w.get("widget_type") == "POST_ROW"]
             for w in rows:
                 payload = w["data"].get("action", {}).get("payload", {})
@@ -396,6 +402,287 @@ def choose_city(session, query):
             print(f"  -> {c['name']} ({c['slug']})")
             return c
         query = sel or None
+
+
+# --------------------------------------------------------------------------- #
+# District (neighborhood) selection within a city
+# --------------------------------------------------------------------------- #
+DISTRICTS_URL = "https://api.divar.ir/v8/places/cities/{city_id}/districts"
+EN_DIRECTION = {"west": "غرب", "east": "شرق", "north": "شمال", "south": "جنوب",
+                "central": "مرکز", "center": "مرکز", "centre": "مرکز"}
+
+
+def fetch_districts(session, city_id):
+    j = _request(session, "GET", DISTRICTS_URL.format(city_id=city_id),
+                 headers={"User-Agent": HEADERS["User-Agent"]}).json()
+    return j.get("districts", [])
+
+
+def _translate_terms(text):
+    """Map English direction words to Persian so they match Persian district names."""
+    out = text or ""
+    for en, fa in EN_DIRECTION.items():
+        out = re.sub(rf"\b{en}\b", fa, out, flags=re.IGNORECASE)
+    return out
+
+
+def match_districts(query, districts):
+    q = _translate_terms(query).strip().lower()
+    qn = _norm(_translate_terms(query))
+    if not qn:
+        return []
+    exact = [d for d in districts
+             if d.get("slug", "").lower() == q or _norm(d.get("name", "")) == qn]
+    if exact:
+        return exact
+    return [d for d in districts
+            if (qn and qn in _norm(d.get("name", ""))) or q in d.get("slug", "").lower()]
+
+
+def find_city_in_text(text, cities):
+    """Detect a city mentioned anywhere in `text`. Return (city, remainder_text)."""
+    translated = _translate_terms(text)
+    tn = _norm(translated)
+    tl = translated.lower()
+    best, best_len, kind = None, 0, None
+    for c in cities:
+        name_n = _norm(c.get("name", ""))
+        if name_n and name_n in tn and len(name_n) > best_len:
+            best, best_len, kind = c, len(name_n), "name"
+    if not best:
+        for c in cities:
+            slug = c.get("slug", "").lower()
+            if slug and re.search(rf"(^|[\s\-]){re.escape(slug)}($|[\s\-])", tl) and len(slug) > best_len:
+                best, best_len, kind = c, len(slug), "slug"
+    if not best:
+        return None, text
+    drop = best["name"] if kind == "name" else best["slug"]
+    remainder = re.sub(re.escape(drop), " ", translated, flags=re.IGNORECASE).strip(" -،,")
+    return best, remainder
+
+
+def _pick_districts(matches, district_query):
+    """Given >1 matching districts, let the user choose one / several / all."""
+    matches = matches[:25]
+    print(f"  Found {len(matches)} areas matching '{district_query}':")
+    for i, d in enumerate(matches, 1):
+        print(f"    {i:>2}. {d['name']}")
+    print("     a. ALL of the above")
+    sel = input("  Pick number(s) (e.g. 1 or 1,3) or 'a' for all [a]: ").strip().lower()
+    if sel in ("", "a", "all"):
+        return matches
+    chosen = []
+    for part in re.split(r"[,\s]+", sel):
+        if part.isdigit() and 1 <= int(part) <= len(matches):
+            chosen.append(matches[int(part) - 1])
+    return chosen or matches
+
+
+def resolve_location(session, query):
+    """Resolve a free-form location string into (city, district_ids, label).
+
+    Handles: 'tehran', 'تهران', 'غرب تهران', 'Tehran West', 'karaj gohardasht',
+    'fardis' (its own city), etc. Asks to narrow to a district when none was given."""
+    cities = fetch_cities(session)
+    interactive = query is None
+    city = None
+    remainder = ""
+
+    while city is None:
+        if not query:
+            try:
+                query = input("\nWhere? (city, optionally an area — e.g.  tehran  /  "
+                              "غرب تهران  /  karaj gohardasht ): ")
+            except EOFError:
+                print("No location provided.", file=sys.stderr)
+                sys.exit(1)
+        query = query.strip().strip("﻿​‎‏").strip()
+        city, remainder = find_city_in_text(query, cities)
+        if city is None:
+            cand = match_cities(query, cities)
+            if len(cand) == 1:
+                city, remainder = cand[0], ""
+            elif len(cand) > 1:
+                cand = cand[:20]
+                print(f"  Multiple cities match '{query}':")
+                for i, c in enumerate(cand, 1):
+                    print(f"    {i:>2}. {c['name']}  ({c['slug']})")
+                sel = input("  Pick a number: ").strip()
+                if sel.isdigit() and 1 <= int(sel) <= len(cand):
+                    city, remainder = cand[int(sel) - 1], ""
+            if city is None:
+                print(f"  No city found for '{query}'. Try e.g. tehran, karaj, mashhad, isfahan.")
+                query = None
+    print(f"  City: {city['name']} ({city['slug']})")
+
+    # District within the city
+    district_query = remainder
+    if interactive and not district_query:
+        district_query = input(f"  Limit to an area within {city['name']}? "
+                               f"(Enter = whole city, or type an area): ").strip().strip("﻿​‎‏")
+
+    if not district_query:
+        return city, None, None
+
+    districts = fetch_districts(session, city["id"])
+    while True:
+        matches = match_districts(district_query, districts)
+        if not matches:
+            print(f"  No area matching '{district_query}' in {city['name']}.")
+            if not interactive:
+                return city, None, None
+            district_query = input("  Try another area name, or press Enter to search the "
+                                   "whole city: ").strip().strip("﻿​‎‏")
+            if not district_query:
+                return city, None, None
+            continue
+        if len(matches) == 1:
+            d = matches[0]
+            print(f"  Area: {d['name']}")
+            return city, [d["id"]], d["name"]
+        chosen = _pick_districts(matches, district_query) if interactive else matches
+        ids = [d["id"] for d in chosen]
+        label = chosen[0]["name"] if len(chosen) == 1 else _translate_terms(district_query).strip()
+        print(f"  Areas: {', '.join(d['name'] for d in chosen)}")
+        return city, ids, label
+
+
+# --------------------------------------------------------------------------- #
+# Optional free-form search filters (price / area / rooms / year / amenities)
+# --------------------------------------------------------------------------- #
+def _to_toman(value, unit_hint):
+    if "میلیارد" in unit_hint or "billion" in unit_hint:
+        return value * 1_000_000_000
+    if "میلیون" in unit_hint or "million" in unit_hint:
+        return value * 1_000_000
+    if value < 10_000:          # bare small number with no unit -> assume billions
+        return value * 1_000_000_000
+    return value
+
+
+_LO_WORDS = ["over", "above", "more", "at least", "min", "from", "after", "newer", "least",
+             "بالای", "بیش", "حداقل", "بزرگتر", "بعد", "از بالا"]
+_HI_WORDS = ["under", "below", "less", "max", "up to", "most", "before", "older", "maximum",
+             "زیر", "کمتر", "حداکثر", "کوچکتر", "پایین", "قبل", "تا"]
+# Persian word-numbers, converted only when they sit right before a room word.
+_PWN = {"یک": "1", "دو": "2", "سه": "3", "چهار": "4", "پنج": "5", "شش": "6"}
+_EWN = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6"}
+
+
+def _constraint(clause):
+    """Parse a clause into (lo, hi). Understands ranges and comparators."""
+    nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", clause)]
+    if not nums:
+        return None, None
+    if len(nums) >= 2 and ("between" in clause or "بین" in clause or " to " in clause
+                           or " تا " in clause or "-" in clause or "–" in clause):
+        return min(nums[0], nums[1]), max(nums[0], nums[1])
+    n = nums[0]
+    if any(w in clause for w in _HI_WORDS):
+        return None, n
+    if any(w in clause for w in _LO_WORDS):
+        return n, None
+    return n, n
+
+
+def _preprocess_filter(text):
+    t = fa_to_en(text).lower().replace("متری", "متر").replace("m²", "m2")
+    for w, d in _PWN.items():
+        t = re.sub(rf"(?<![‌؀-ۿ]){w}(?=[\s‌]*(?:خواب|اتاق))", d, t)
+    for w, d in _EWN.items():
+        t = re.sub(rf"\b{w}\b(?=\s*(?:room|bed))", d, t)
+    return t
+
+
+def parse_filters(text):
+    """Turn a free-form description into (descriptions, predicates).
+
+    Understands, in English or Persian, comma-separated constraints such as:
+      'price under 5 billion', 'بین ۳ تا ۵ میلیارد', 'area between 100 and 150 m2',
+      'بالای ۱۲۰ متر', '2 rooms', 'سه خوابه', 'built after 1400', 'نوساز',
+      'with parking', 'با آسانسور', 'no elevator'."""
+    if not text or not text.strip():
+        return [], []
+    full = _preprocess_filter(text)
+    full = re.sub(r"(\d)\s+and\s+(\d)", r"\1 to \2", full)   # keep "between X and Y" intact
+    clauses = [c for c in re.split(r"[,،؛;\n]+| and ", full) if c.strip()]
+    descs, preds, seen = [], [], set()
+
+    def has(c, kws):
+        return any(k in c for k in kws)
+
+    for clause in clauses:
+        c = " " + clause.strip() + " "
+
+        if "price" not in seen and has(c, ["میلیارد", "میلیون", "تومان", "price", "قیمت", "بودجه", "budget"]):
+            lo, hi = _constraint(c)
+            if lo is not None or hi is not None:
+                lo_t = _to_toman(lo, c) if lo is not None else None
+                hi_t = _to_toman(hi, c) if hi is not None else None
+                seen.add("price")
+                descs.append("price " + (f"{lo_t:,.0f}–{hi_t:,.0f}" if lo_t and hi_t else
+                                         f"≤ {hi_t:,.0f}" if hi_t else f"≥ {lo_t:,.0f}") + " Toman")
+                preds.append(lambda r, lo=lo_t, hi=hi_t: _num_ok(r.get("Total price (Toman)"), lo, hi))
+
+        if "area" not in seen and has(c, ["m2", "متر", "متراژ", "meter", "area", "sqm"]):
+            lo, hi = _constraint(c)
+            if lo is not None or hi is not None:
+                seen.add("area")
+                descs.append("area " + (f"{lo:g}–{hi:g} m²" if lo and hi else
+                                        f"≤ {hi:g} m²" if hi else f"≥ {lo:g} m²"))
+                preds.append(lambda r, lo=lo, hi=hi: _num_ok(r.get("Area (m2)"), lo, hi))
+
+        if "rooms" not in seen and has(c, ["room", "bed", "خواب", "اتاق"]):
+            lo, hi = _constraint(c)
+            if lo is not None or hi is not None:
+                seen.add("rooms")
+                descs.append("rooms " + (f"{lo:g}–{hi:g}" if lo and hi and lo != hi else f"{(hi or lo):g}"))
+                preds.append(lambda r, lo=lo, hi=hi: _num_ok(_room_int(r.get("Rooms")), lo, hi))
+
+        if "year" not in seen and ("نوساز" in c or "newly built" in c or "new build" in c):
+            seen.add("year")
+            descs.append("built ≥ 1400 (نوساز)")
+            preds.append(lambda r: _num_ok(r.get("Year built"), 1400, None))
+        elif "year" not in seen and has(c, ["ساخت", "سال", "year", "built", "newer", "age"]):
+            lo, hi = _constraint(c)
+            if lo is not None or hi is not None:
+                seen.add("year")
+                descs.append("year " + (f"{lo:g}–{hi:g}" if lo and hi else
+                                        f"≤ {hi:g}" if hi else f"≥ {lo:g}"))
+                preds.append(lambda r, lo=lo, hi=hi: _num_ok(r.get("Year built"), lo, hi))
+
+        if "elev" not in seen and ("آسانسور" in c or "elevator" in c):
+            want = not (("no " in c and "elevator" in c) or "بدون آسانسور" in c or "آسانسور ندار" in c)
+            seen.add("elev")
+            descs.append(("with" if want else "no") + " elevator")
+            preds.append(lambda r, want=want: (r.get("Elevator") == "Yes") == want)
+
+        if "park" not in seen and ("پارکینگ" in c or "parking" in c):
+            want = not (("no " in c and "parking" in c) or "بدون پارکینگ" in c or "پارکینگ ندار" in c)
+            seen.add("park")
+            descs.append(("with" if want else "no") + " parking")
+            preds.append(lambda r, want=want: (r.get("Parking") == "Yes") == want)
+
+    return descs, preds
+
+
+def _num_ok(value, lo, hi):
+    if value is None:
+        return False
+    if lo is not None and value < lo:
+        return False
+    if hi is not None and value > hi:
+        return False
+    return True
+
+
+def _room_int(rooms):
+    if rooms is None:
+        return None
+    digits = re.sub(r"\D", "", fa_to_en(str(rooms)))
+    if digits:
+        return int(digits)
+    return 0 if ("بدون" in str(rooms) or "studio" in str(rooms).lower()) else None
 
 
 # --------------------------------------------------------------------------- #
@@ -569,7 +856,7 @@ def write_excel(rows, path):
 
     wb = Workbook()
     ws = wb.active
-    ws.title = "Karaj Houses"
+    ws.title = "Houses"
     ws.sheet_view.rightToLeft = True
 
     header_fill = PatternFill("solid", fgColor="1F4E78")
@@ -614,14 +901,19 @@ def write_excel(rows, path):
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
+def _safe_filename(s):
+    return re.sub(r'[\\/:*?"<>|]+', " ", s).strip()
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Scrape house listings (apartments + residential villas) from Divar, for any Iranian city.")
-    ap.add_argument("--city", default=None, help="city slug or Persian name (e.g. tehran, کرج). If omitted, you'll be prompted.")
+    ap = argparse.ArgumentParser(description="Scrape house listings (apartments + residential villas) from Divar, for any Iranian city/area.")
+    ap.add_argument("--city", default=None, help="location: city, or 'area city' (e.g. tehran, 'غرب تهران'). If omitted, you'll be prompted.")
+    ap.add_argument("--filter", default=None, help="free-form filters, e.g. 'price under 5 billion, area 100-150, 2 rooms'")
     ap.add_argument("--max", type=int, default=500, help="max listings to collect (default 500)")
     ap.add_argument("--all", action="store_true", help="collect everything Divar will paginate")
     ap.add_argument("--sort", default="price", help="sort key(s), comma-separated: " + ", ".join(sorted(set(SORT_KEYS))))
     ap.add_argument("--order", choices=["asc", "desc"], default="desc", help="sort direction (default desc)")
-    ap.add_argument("--out", default=None, help="output .xlsx path (default '<City> - <date>.xlsx')")
+    ap.add_argument("--out", default=None, help="output .xlsx path (default 'Results/<City>[ - <area>] - <date>.xlsx')")
     args = ap.parse_args()
 
     if _fa_words is None:
@@ -629,25 +921,32 @@ def main():
               "  Install with:  pip install num2fawords", file=sys.stderr)
 
     session = requests.Session()
+    interactive = args.city is None
 
-    # 1) Which city?
-    city = choose_city(session, args.city)
+    # 1) Where? (city + optional district)
+    city, district_ids, area_label = resolve_location(session, args.city)
     city_id = str(city["id"])
     apply_zones = (city["slug"] == KARAJ_SLUG)
 
-    # 2) How many? (prompt only in interactive mode)
-    interactive = args.city is None
-    if interactive:
-        max_items = prompt_count()
-    else:
-        max_items = 10**9 if args.all else args.max
+    # 2) How many?
+    max_items = prompt_count() if interactive else (10**9 if args.all else args.max)
 
-    out = args.out or f"{city['slug'].title()} - {datetime.now():%Y-%m-%d}.xlsx"
+    # 3) Optional free-form filters
+    filter_text = args.filter
+    if interactive and filter_text is None:
+        filter_text = input("\nAny filters? (e.g. 'price under 5 billion, area 100-150 m2, "
+                            "2 rooms, با پارکینگ' — or Enter to skip): ").strip().strip("﻿​‎‏")
+    descs, preds = parse_filters(filter_text or "")
+    if filter_text and not descs:
+        print("  (couldn't parse any filters from that — continuing without them)")
+    elif descs:
+        print("  Filters understood: " + "; ".join(descs))
 
+    where = city["name"] + (f" / {area_label}" if area_label else "")
     print(f"\nCollecting up to {'ALL' if max_items >= 10**9 else max_items} houses in "
-          f"{city['name']} (apartments + residential villas, excluding garden-villas & land)...")
+          f"{where} (apartments + residential villas, excluding garden-villas & land)...")
 
-    tokens = collect_tokens(session, city_id, max_items, apply_zones)
+    tokens = collect_tokens(session, city_id, max_items, apply_zones, district_ids)
     print(f"Found {len(tokens)} listings after filtering. Fetching details...")
 
     rows = []
@@ -673,10 +972,26 @@ def main():
     if before != len(rows):
         print(f"Dropped {before - len(rows)} listings with spam/placeholder prices.")
 
-    types = Counter(r.get("Property type") for r in rows)
-    print("Mix:", dict(types))
+    # Apply user filters
+    if preds:
+        before = len(rows)
+        rows = [r for r in rows if all(p(r) for p in preds)]
+        print(f"Filters matched {len(rows)} of {before} listings.")
+        if not rows:
+            print("No listings matched your filters — try loosening them.", file=sys.stderr)
+            sys.exit(1)
+
+    print("Mix:", dict(Counter(r.get("Property type") for r in rows)))
 
     rows = sort_rows(rows, args.sort, args.order)
+
+    if args.out:
+        out = args.out
+    else:
+        name = _safe_filename(city["slug"].title() + (f" - {area_label}" if area_label else ""))
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        out = os.path.join(RESULTS_DIR, f"{name} - {datetime.now():%Y-%m-%d}.xlsx")
+
     headers, out = write_excel(rows, out)
     print(f"\nSaved {len(rows)} houses -> {out}  (sorted by {args.sort} {args.order})")
     print(f"Columns ({len(headers)}): {', '.join(headers)}")
