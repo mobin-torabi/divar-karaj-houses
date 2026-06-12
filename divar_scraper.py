@@ -64,13 +64,27 @@ RETRIES = 3
 FEATURE_MODAL_TITLE = "ویژگی‌ها و امکانات"
 
 # --- Garden-villa exclusion (applied to house-villa listings only) ---------- #
-# Divar has no structured field separating residential villas from garden-villas,
-# so we use title/neighborhood signals. Tune these lists as needed.
+# Goal: keep apartments + detached/residential villa-houses (خانه ویلایی), and drop
+# anything garden/orchard/recreational (باغ‌ویلا) as aggressively as possible.
+# Divar has no structured field for this, so we read title/neighborhood signals.
+# These lists are universal (apply to every city) — tune as needed.
 GARDEN_KEYWORDS = ["باغویلا", "ویلاباغ", "باغچه", "خانهباغ", "خونهباغ",
-                   "ویلاجنگلی", "باغجنگلی", "خانهجنگلی"]
+                   "ویلاجنگلی", "باغجنگلی", "خانهجنگلی", "جنگلی", "ویوجنگل",
+                   "مشجر", "ییلاقی", "ییلاق", "تفریحی", "کشاورزی", "ویلاییباغ",
+                   "باغویلایی", "زمینکشاورزی", "باغمشجر"]
+# Place-name zones that are garden-villa hotspots near Karaj. These are NOT applied
+# to other cities (e.g. زعفرانیه / چهارباغ are residential elsewhere).
 GARDEN_ZONES = ["کردان", "سهیلیه", "زعفرانیه", "تهراندشت", "سرخاب",
-                "سعیدآباد", "چهارباغ", "کردزار"]
+                "سعیدآباد", "چهارباغ", "کردزار", "کرشته", "آدران", "والیان"]
 GARDEN_BARE = re.compile(r"باغ[0-9۰-۹]")   # e.g. "باغ ۵۰۰۰ متری" (an orchard, not a house)
+# A standalone "باغ" word (e.g. "فروش باغ", "باغ ویلا") almost always means a garden —
+# but several legitimate residential neighborhoods contain "باغ"; don't drop those.
+GARDEN_WORD = re.compile(r"(?:^|[\s‌])باغ(?:[\s‌]|$|[0-9۰-۹])")
+BAGH_EXEMPT = ["باغستان", "باغفردوس", "باغفیض", "چهارباغ", "باغ ملک", "باغملک"]
+
+# Interactive "how many?" menu options. 500 is the maximum.
+MAX_LISTINGS = 500
+COUNT_OPTIONS = [10, 50, 200, 500]
 
 # --- Spam price guard ------------------------------------------------------- #
 # Drop listings with absurd total prices (placeholders like 1,000 Toman or
@@ -217,15 +231,23 @@ def _norm(s):
 def is_garden_villa(title, district, apply_zones=True):
     """True if a house-villa listing looks like a garden-villa / orchard (to exclude).
 
-    Keyword/orchard signals are universal; the place-name zone list is Karaj-specific
-    and only applied when apply_zones is True (i.e. city == Karaj)."""
-    t = _norm(title) + " " + _norm(district)
+    Keyword/orchard/bare-باغ signals are universal; the place-name zone list is
+    Karaj-specific and only applied when apply_zones is True (i.e. city == Karaj)."""
+    raw = f"{title or ''} {district or ''}"
+    t = _norm(title) + "|" + _norm(district)
     if any(kw in t for kw in GARDEN_KEYWORDS):
-        return True
-    if apply_zones and any(_norm(z) in t for z in GARDEN_ZONES):
         return True
     if GARDEN_BARE.search(t):
         return True
+    if apply_zones and any(_norm(z) in t for z in GARDEN_ZONES):
+        return True
+    # standalone "باغ" word -> garden/orchard, unless it's an exempt residential name
+    if GARDEN_WORD.search(raw):
+        cleaned = t
+        for ex in BAGH_EXEMPT:
+            cleaned = cleaned.replace(_norm(ex), "")
+        if "باغ" in cleaned:
+            return True
     return False
 
 
@@ -319,6 +341,27 @@ def match_cities(query, cities):
         return exact
     return [c for c in cities
             if q in c.get("slug", "").lower() or (qn and qn in _norm(c.get("name", "")))]
+
+
+def prompt_count():
+    """Ask how many listings to fetch (10 / 50 / 200 / 500, where 500 is the max)."""
+    print("\nHow many listings to fetch?")
+    for i, n in enumerate(COUNT_OPTIONS, 1):
+        label = f"{n}" + ("  (maximum)" if n == MAX_LISTINGS else "")
+        print(f"   {i}) {label}")
+    while True:
+        raw = input(f"Choose 1-{len(COUNT_OPTIONS)} [default {len(COUNT_OPTIONS)}]: ").strip().strip("﻿​")
+        if raw == "":
+            return MAX_LISTINGS
+        if raw.isdigit():
+            n = int(raw)
+            if 1 <= n <= len(COUNT_OPTIONS):       # menu index
+                return COUNT_OPTIONS[n - 1]
+            if n in COUNT_OPTIONS:                  # typed the number itself
+                return n
+            if 0 < n < MAX_LISTINGS:                # any number under the max
+                return n
+        print("  Please choose 1, 2, 3 or 4.")
 
 
 def choose_city(session, query):
@@ -594,14 +637,8 @@ def main():
 
     # 2) How many? (prompt only in interactive mode)
     interactive = args.city is None
-    if interactive and not args.all:
-        raw = input("How many listings to fetch? [Enter for 500, or a number, or 'all']: ").strip().strip("﻿​").lower()
-        if raw == "all":
-            max_items = 10**9
-        elif raw.isdigit() and int(raw) > 0:
-            max_items = int(raw)
-        else:
-            max_items = 500
+    if interactive:
+        max_items = prompt_count()
     else:
         max_items = 10**9 if args.all else args.max
 

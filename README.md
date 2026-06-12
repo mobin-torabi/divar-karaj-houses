@@ -42,11 +42,12 @@ adds any unmapped spec as an extra column automatically.
 
 - ✅ **Apartments** (`apartment-sell`) — آپارتمان، پنت‌هاوس، برج
 - ✅ **Residential villa-houses** (`house-villa-sell`) — خانه/ویلای مسکونی in the city
-- ❌ **Garden-villas** (باغ‌ویلا) — filtered out by title/neighborhood signals, because
-  Divar has no structured field separating them from residential villas. The keyword
-  list (`GARDEN_KEYWORDS`) applies everywhere; the place-name `GARDEN_ZONES` list is
-  Karaj-specific and only applied when the chosen city is Karaj. Both are at the top of
-  the script and easy to tune.
+- ❌ **Garden-villas / orchards** (باغ‌ویلا، باغ، جنگلی، ییلاقی …) — filtered out
+  aggressively by title/neighborhood signals, because Divar has no structured field
+  separating them from residential villas. Universal `GARDEN_KEYWORDS` + a standalone
+  «باغ» rule catch gardens everywhere (with a `BAGH_EXEMPT` list so legitimate
+  «باغ»-named neighborhoods like باغستان / باغ‌فردوس are kept); the place-name
+  `GARDEN_ZONES` list is Karaj-specific. All are at the top of the script and easy to tune.
 - ❌ **Bare land / old buildings** (`plot-old`) — not fetched.
 
 ## How it works
@@ -75,7 +76,11 @@ missing), creates a local `.venv`, installs the dependencies, then asks:
 
 ```
 Enter the city (English slug or Persian name, e.g.  karaj  /  تهران ):
-How many listings to fetch? [Enter for 500, or a number, or 'all']:
+How many listings to fetch?
+   1) 10
+   2) 50
+   3) 200
+   4) 500  (maximum)
 ```
 
 It then writes `<City> - <date>.xlsx` (e.g. `Tehran - 2026-06-12.xlsx`) into this folder.
