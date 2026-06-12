@@ -5,6 +5,7 @@ Results/*
 
 # Scratch / probe scripts
 _*.py
+_commitmsg.txt
 
 # Python
 __pycache__/
