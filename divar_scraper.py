@@ -50,7 +50,6 @@ except ImportError:
 # Config
 # --------------------------------------------------------------------------- #
 # City is chosen at runtime (via --city or an interactive prompt).
-KARAJ_SLUG = "karaj"                # the garden-villa zone list below is Karaj-specific
 # Residential dwellings only: apartments + houses/villas. Garden-villas are
 # filtered out below; bare land (plot-old) is not fetched at all.
 CATEGORIES = ["house-villa-sell", "apartment-sell"]
@@ -65,19 +64,15 @@ TIMEOUT = 30
 RETRIES = 3
 FEATURE_MODAL_TITLE = "ویژگی‌ها و امکانات"
 
-# --- Garden-villa exclusion (applied to house-villa listings only) ---------- #
+# --- Garden-villa exclusion (applied to house-villa listings, every city alike) - #
 # Goal: keep apartments + detached/residential villa-houses (خانه ویلایی), and drop
 # anything garden/orchard/recreational (باغ‌ویلا) as aggressively as possible.
 # Divar has no structured field for this, so we read title/neighborhood signals.
-# These lists are universal (apply to every city) — tune as needed.
+# Everything here is universal — there is NO city-specific logic anywhere.
 GARDEN_KEYWORDS = ["باغویلا", "ویلاباغ", "باغچه", "خانهباغ", "خونهباغ",
                    "ویلاجنگلی", "باغجنگلی", "خانهجنگلی", "جنگلی", "ویوجنگل",
                    "مشجر", "ییلاقی", "ییلاق", "تفریحی", "کشاورزی", "ویلاییباغ",
                    "باغویلایی", "زمینکشاورزی", "باغمشجر"]
-# Place-name zones that are garden-villa hotspots near Karaj. These are NOT applied
-# to other cities (e.g. زعفرانیه / چهارباغ are residential elsewhere).
-GARDEN_ZONES = ["کردان", "سهیلیه", "زعفرانیه", "تهراندشت", "سرخاب",
-                "سعیدآباد", "چهارباغ", "کردزار", "کرشته", "آدران", "والیان"]
 GARDEN_BARE = re.compile(r"باغ[0-9۰-۹]")   # e.g. "باغ ۵۰۰۰ متری" (an orchard, not a house)
 # A standalone "باغ" word (e.g. "فروش باغ", "باغ ویلا") almost always means a garden —
 # but several legitimate residential neighborhoods contain "باغ"; don't drop those.
@@ -234,18 +229,16 @@ def _norm(s):
     return re.sub(r"[\s‌‎‏﻿​]", "", s or "")
 
 
-def is_garden_villa(title, district, apply_zones=True):
+def is_garden_villa(title, district):
     """True if a house-villa listing looks like a garden-villa / orchard (to exclude).
 
-    Keyword/orchard/bare-باغ signals are universal; the place-name zone list is
-    Karaj-specific and only applied when apply_zones is True (i.e. city == Karaj)."""
+    Purely content-based (title + neighborhood text); applied identically for every
+    city. No city-specific rules."""
     raw = f"{title or ''} {district or ''}"
     t = _norm(title) + "|" + _norm(district)
     if any(kw in t for kw in GARDEN_KEYWORDS):
         return True
     if GARDEN_BARE.search(t):
-        return True
-    if apply_zones and any(_norm(z) in t for z in GARDEN_ZONES):
         return True
     # standalone "باغ" word -> garden/orchard, unless it's an exempt residential name
     if GARDEN_WORD.search(raw):
@@ -283,7 +276,7 @@ def fetch_list_page(session, city_id, category, district_ids=None, pagination_da
     return _request(session, "POST", LIST_URL, headers=HEADERS, data=json.dumps(body)).json()
 
 
-def collect_tokens(session, city_id, max_items, apply_zones=True, district_ids=None):
+def collect_tokens(session, city_id, max_items, district_ids=None):
     """Collect (token, web_info) across categories, interleaving pages so both
     apartments and residential villas are represented. Garden-villas are filtered
     out (on title/neighborhood) before any detail fetch."""
@@ -306,7 +299,7 @@ def collect_tokens(session, city_id, max_items, apply_zones=True, district_ids=N
                     continue
                 wi = payload.get("web_info", {})
                 if category != APARTMENT_CATEGORY and is_garden_villa(
-                        wi.get("title", ""), wi.get("district_persian", ""), apply_zones):
+                        wi.get("title", ""), wi.get("district_persian", "")):
                     continue
                 seen.add(token)
                 collected.append((token, wi))
@@ -457,7 +450,9 @@ def find_city_in_text(text, cities):
     if not best:
         return None, text
     drop = best["name"] if kind == "name" else best["slug"]
-    remainder = re.sub(re.escape(drop), " ", translated, flags=re.IGNORECASE).strip(" -،,")
+    # remove only the whole-word city mention (so "tehran" doesn't get cut out of "tehranpars")
+    remainder = re.sub(rf"(^|[\s\-]){re.escape(drop)}($|[\s\-])", " ", translated,
+                       flags=re.IGNORECASE).strip(" -،,")
     return best, remainder
 
 
@@ -478,21 +473,91 @@ def _pick_districts(matches, district_query):
     return chosen or matches
 
 
+# Direction words -> canonical key. A direction means the GEOGRAPHIC part of the city
+# (or of a named area), computed from district centroids — NOT districts whose name
+# happens to contain the word. So "Tehran west" = the western third of Tehran.
+DIR_WORDS = {
+    "west": "west", "غرب": "west", "غربی": "west",
+    "east": "east", "شرق": "east", "شرقی": "east",
+    "north": "north", "شمال": "north", "شمالی": "north",
+    "south": "south", "جنوب": "south", "جنوبی": "south",
+    "center": "central", "central": "central", "centre": "central",
+    "مرکز": "central", "مرکزی": "central",
+}
+DIR_FRACTION = 0.30   # a "direction" keeps roughly this share of the area, by centroid
+# Persian directional suffix used in district names (تهرانپارس غربی = "Tehranpars west").
+PERSIAN_DIR_SUFFIX = {"west": "غرب", "east": "شرق", "north": "شمال", "south": "جنوب", "central": "مرکز"}
+
+
+def extract_direction(text):
+    """Pull a direction word out of `text`. Return (direction|None, rest_text)."""
+    toks = [tk for tk in re.split(r"[\s‌_\-]+", (text or "").strip()) if tk]
+    direction, rest = None, []
+    for tk in toks:
+        key = DIR_WORDS.get(tk.lower())
+        if key and direction is None:
+            direction = key
+        else:
+            rest.append(tk)
+    return direction, " ".join(rest).strip()
+
+
+def apply_direction(districts, direction, fraction=DIR_FRACTION):
+    """Keep the districts that lie in `direction` (by centroid lat/long)."""
+    pts = [(d, d.get("centroid", {}).get("latitude"), d.get("centroid", {}).get("longitude"))
+           for d in districts]
+    pts = [(d, la, lo) for d, la, lo in pts
+           if isinstance(la, (int, float)) and isinstance(lo, (int, float)) and (la or lo)]
+    if not pts:
+        return districts
+    if direction == "west":
+        pts.sort(key=lambda x: x[2])
+    elif direction == "east":
+        pts.sort(key=lambda x: -x[2])
+    elif direction == "north":
+        pts.sort(key=lambda x: -x[1])
+    elif direction == "south":
+        pts.sort(key=lambda x: x[1])
+    else:  # central
+        clat = sum(p[1] for p in pts) / len(pts)
+        clon = sum(p[2] for p in pts) / len(pts)
+        pts.sort(key=lambda x: (x[1] - clat) ** 2 + (x[2] - clon) ** 2)
+    k = max(1, round(len(pts) * fraction))
+    return [d for d, _, _ in pts[:k]]
+
+
+def exact_districts(query, districts):
+    """Districts whose name/slug exactly equals the query (a proper name, e.g. شهرک غرب)."""
+    q = (query or "").strip().lower()
+    qn = _norm(query)
+    return [d for d in districts if _norm(d.get("name", "")) == qn or d.get("slug", "").lower() == q]
+
+
+def _announce(chosen, where):
+    names = ", ".join(d["name"] for d in chosen[:8])
+    more = f" … (+{len(chosen) - 8} more)" if len(chosen) > 8 else ""
+    print(f"  Selected {len(chosen)} area(s) in the {where}: {names}{more}")
+
+
 def resolve_location(session, query):
     """Resolve a free-form location string into (city, district_ids, label).
 
-    Handles: 'tehran', 'تهران', 'غرب تهران', 'Tehran West', 'karaj gohardasht',
-    'fardis' (its own city), etc. Asks to narrow to a district when none was given."""
+    Works the same for every city. Understands, in either language/order:
+      'tehran', 'تهران'                      -> whole city
+      'karaj gohardasht', 'کرج گوهردشت'      -> a named area
+      'tehran west', 'غرب تهران'             -> the GEOGRAPHIC west of the city
+      'west tehranpars tehran'               -> the west of a named area
+      'fardis'                               -> its own city on Divar
+    """
     cities = fetch_cities(session)
     interactive = query is None
-    city = None
-    remainder = ""
+    city, remainder = None, ""
 
     while city is None:
         if not query:
             try:
-                query = input("\nWhere? (city, optionally an area — e.g.  tehran  /  "
-                              "غرب تهران  /  karaj gohardasht ): ")
+                query = input("\nWhere? (city, optionally an area and/or a direction — e.g.  "
+                              "tehran  /  غرب تهران  /  karaj gohardasht ): ")
             except EOFError:
                 print("No location provided.", file=sys.stderr)
                 sys.exit(1)
@@ -515,36 +580,60 @@ def resolve_location(session, query):
                 query = None
     print(f"  City: {city['name']} ({city['slug']})")
 
-    # District within the city
-    district_query = remainder
-    if interactive and not district_query:
-        district_query = input(f"  Limit to an area within {city['name']}? "
-                               f"(Enter = whole city, or type an area): ").strip().strip("﻿​‎‏")
-
-    if not district_query:
+    area_text = remainder
+    if interactive and not area_text:
+        area_text = input(f"  Narrow within {city['name']}? (Enter = whole city, or an area "
+                          f"and/or direction — e.g. 'گوهردشت', 'north', 'west tehranpars'): "
+                          ).strip().strip("﻿​‎‏")
+    if not area_text:
         return city, None, None
 
     districts = fetch_districts(session, city["id"])
+    direction, rest = extract_direction(area_text)
+
+    # A) pure direction -> geographic part of the whole city
+    if direction and not rest:
+        chosen = apply_direction(districts, direction)
+        _announce(chosen, f"{direction} of {city['name']}")
+        return city, [d["id"] for d in chosen], direction
+
+    # B) direction + name -> prefer a proper directional district name (تهرانپارس غربی =
+    #    "Tehranpars west"); else the geographic side of that named area; else whole-city geo.
+    if direction and rest:
+        exact = exact_districts(area_text, districts)
+        if exact:
+            print(f"  Area: {exact[0]['name']}")
+            return city, [d["id"] for d in exact], exact[0]["name"]
+        base = match_districts(rest, districts)
+        if base:
+            suffix = PERSIAN_DIR_SUFFIX[direction]
+            named_dir = [d for d in base if suffix in _norm(d["name"])]
+            if named_dir:
+                print(f"  Area: {', '.join(d['name'] for d in named_dir)}")
+                return city, [d["id"] for d in named_dir], named_dir[0]["name"]
+            chosen = apply_direction(base, direction)
+        else:
+            chosen = apply_direction(districts, direction)
+        _announce(chosen, f"{direction} of {rest}")
+        return city, [d["id"] for d in chosen], f"{rest} {direction}"
+
+    # C) no direction -> match by name (interactive pick if several)
     while True:
-        matches = match_districts(district_query, districts)
-        if not matches:
-            print(f"  No area matching '{district_query}' in {city['name']}.")
-            if not interactive:
-                return city, None, None
-            district_query = input("  Try another area name, or press Enter to search the "
-                                   "whole city: ").strip().strip("﻿​‎‏")
-            if not district_query:
-                return city, None, None
-            continue
-        if len(matches) == 1:
-            d = matches[0]
-            print(f"  Area: {d['name']}")
-            return city, [d["id"]], d["name"]
-        chosen = _pick_districts(matches, district_query) if interactive else matches
-        ids = [d["id"] for d in chosen]
-        label = chosen[0]["name"] if len(chosen) == 1 else _translate_terms(district_query).strip()
-        print(f"  Areas: {', '.join(d['name'] for d in chosen)}")
-        return city, ids, label
+        matches = match_districts(area_text, districts)
+        if matches:
+            if len(matches) == 1:
+                d = matches[0]
+                print(f"  Area: {d['name']}")
+                return city, [d["id"]], d["name"]
+            chosen = _pick_districts(matches, area_text) if interactive else matches
+            print(f"  Areas: {', '.join(d['name'] for d in chosen)}")
+            return city, [d["id"] for d in chosen], (chosen[0]["name"] if len(chosen) == 1 else area_text)
+        print(f"  No area matching '{area_text}' in {city['name']}.")
+        if not interactive:
+            return city, None, None
+        area_text = input("  Try another area, or press Enter for the whole city: ").strip().strip("﻿​‎‏")
+        if not area_text:
+            return city, None, None
 
 
 # --------------------------------------------------------------------------- #
@@ -926,7 +1015,6 @@ def main():
     # 1) Where? (city + optional district)
     city, district_ids, area_label = resolve_location(session, args.city)
     city_id = str(city["id"])
-    apply_zones = (city["slug"] == KARAJ_SLUG)
 
     # 2) How many?
     max_items = prompt_count() if interactive else (10**9 if args.all else args.max)
@@ -946,7 +1034,7 @@ def main():
     print(f"\nCollecting up to {'ALL' if max_items >= 10**9 else max_items} houses in "
           f"{where} (apartments + residential villas, excluding garden-villas & land)...")
 
-    tokens = collect_tokens(session, city_id, max_items, apply_zones, district_ids)
+    tokens = collect_tokens(session, city_id, max_items, district_ids)
     print(f"Found {len(tokens)} listings after filtering. Fetching details...")
 
     rows = []

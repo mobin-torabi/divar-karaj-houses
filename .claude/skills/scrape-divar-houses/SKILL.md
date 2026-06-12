@@ -38,21 +38,28 @@ py -3 divar_scraper.py --city "غرب تهران" --filter "area 100-150, 2 room
 
 ## How it works (for troubleshooting)
 
-- **Location:** `GET /v8/places/cities` → match slug/Persian name to a `city_id`
-  (Karaj=2, Tehran=1, …). For an area, `GET /v8/places/cities/{id}/districts` → match the
-  remainder (English directions like "west" are translated to غرب) → pass the chosen
-  district ids as `search_data.form_data.data.districts.repeated_string.value`. Note
-  Fardis (فردیس) is its own *city*, not a Karaj district.
+- **Location (`resolve_location`):** `GET /v8/places/cities` → match slug/Persian name to
+  a `city_id`. For an area, `GET /v8/places/cities/{id}/districts` and pass chosen ids as
+  `search_data.form_data.data.districts.repeated_string.value`. Logic, same for every city:
+  - plain area name → `match_districts` (pick list if several);
+  - a **direction** (west/east/north/south/central, EN or FA) → `apply_direction` selects
+    the geographic share (~`DIR_FRACTION`) of districts by **centroid lat/long** — NOT by
+    name. So "tehran north" = نیاوران/دربند/جماران, not names containing شمالی.
+  - direction + named area → prefer the proper directional district (تهرانپارس غربی), else
+    the geographic side of that area.
+  - a real name containing a direction word (شهرک غرب) resolves as that exact district.
+  Any area works for any city (e.g. فردیس is its own city; گوهردشت is a Karaj district).
 - **Filters:** `parse_filters()` reads a free-form string into row predicates applied
   after scraping (price/area/rooms/year ranges, elevator/parking). It echoes what it
   understood; sparse data means a filter can shrink results.
 - **Categories:** `apartment-sell` + `house-villa-sell` (NOT `residential-sell`, which
   also pulls land). `plot-old` (land/کلنگی) is intentionally skipped.
-- **Garden-villa filter:** runs on the list response (title + neighborhood) before
-  fetching details. Drops listings matching `GARDEN_KEYWORDS` (باغویلا/ویلاباغ/باغچه…,
-  applied for every city) or `باغ` + a number (orchard); the place-name `GARDEN_ZONES`
-  list (کردان/سهیلیه/زعفرانیه/تهراندشت/سرخاب…) is Karaj-specific and applied only when
-  the city is Karaj. Apartments are never filtered. Tune these lists at the top of the script.
+- **Garden-villa filter (`is_garden_villa`):** runs on the list response (title +
+  neighborhood) before fetching details, **content-only and identical for every city** —
+  no place/zone lists, no per-city branches. Drops listings matching `GARDEN_KEYWORDS`
+  (باغویلا/ویلاباغ/باغچه/جنگلی/ییلاقی/مشجر…), `باغ`+number (orchard), or a standalone «باغ»
+  word — except names in `BAGH_EXEMPT` (باغستان/باغ‌فردوس/چهارباغ). Apartments are never
+  filtered. Tune the lists at the top of the script.
 - **List:** `POST https://api.divar.ir/v8/postlist/w/search`
   body `{"city_ids":["<id>"],"search_data":{"form_data":{"data":{"category":{"str":{"value":"<cat>"}}}}}}`.
   Tokens at `list_widgets[].data.action.payload.token`; web_info (title, district) is in

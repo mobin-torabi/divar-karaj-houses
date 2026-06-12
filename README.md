@@ -43,11 +43,11 @@ adds any unmapped spec as an extra column automatically.
 - ✅ **Apartments** (`apartment-sell`) — آپارتمان، پنت‌هاوس، برج
 - ✅ **Residential villa-houses** (`house-villa-sell`) — خانه/ویلای مسکونی in the city
 - ❌ **Garden-villas / orchards** (باغ‌ویلا، باغ، جنگلی، ییلاقی …) — filtered out
-  aggressively by title/neighborhood signals, because Divar has no structured field
-  separating them from residential villas. Universal `GARDEN_KEYWORDS` + a standalone
-  «باغ» rule catch gardens everywhere (with a `BAGH_EXEMPT` list so legitimate
-  «باغ»-named neighborhoods like باغستان / باغ‌فردوس are kept); the place-name
-  `GARDEN_ZONES` list is Karaj-specific. All are at the top of the script and easy to tune.
+  aggressively by listing content, because Divar has no structured field separating them
+  from residential villas. The filter is **content-only and identical for every city** —
+  universal `GARDEN_KEYWORDS` + a standalone «باغ» rule, with a `BAGH_EXEMPT` list so
+  legitimate «باغ»-named neighborhoods (باغستان، باغ‌فردوس، چهارباغ…) are kept. There is
+  **no city-specific logic anywhere** in the scraper. Tune the lists at the top of the script.
 - ❌ **Bare land / old buildings** (`plot-old`) — not fetched.
 
 ## How it works
@@ -75,8 +75,8 @@ On first run it locates Python (and on Windows, offers to install it via `winget
 missing), creates a local `.venv`, installs the dependencies, then asks three things:
 
 ```
-Where? (city, optionally an area — e.g.  tehran  /  غرب تهران  /  karaj gohardasht ):
-Limit to an area within <city>? (Enter = whole city, or type an area):
+Where? (city, optionally an area and/or a direction — e.g.  tehran  /  غرب تهران  /  karaj gohardasht ):
+Narrow within <city>? (Enter = whole city, or an area and/or direction — e.g. 'گوهردشت', 'north', 'west tehranpars'):
 How many listings to fetch?
    1) 10
    2) 50
@@ -89,14 +89,20 @@ It then writes the spreadsheet into the **`Results/`** folder as
 `<City>[ - <area>] - <date>.xlsx` (e.g. `Results/Tehran - غرب - 2026-06-12.xlsx`).
 Later runs reuse the `.venv` and start instantly.
 
-### Location is smart
+### Location is smart (and identical for every city)
 
 - Type a **city** (`tehran`, `کرج`, `mashhad`) — or a **city + area** in either order
-  (`غرب تهران`, `Tehran West`, `karaj gohardasht`, `کرج گوهردشت`).
-- English compass words (`west/east/north/south`) are translated, so `Tehran West`
-  finds the غرب districts (شهرک غرب، تهرانپارس غربی…) and lets you pick one or all.
-- If an area matches several districts you get a numbered list (pick some, or `a` = all).
-- `فردیس` (Fardis) is its own city on Divar, so it just works as a city.
+  (`karaj gohardasht`, `کرج گوهردشت`). Any area in any city limits the search to that
+  district. (`فردیس`/Fardis is its own city on Divar, so type it as a city.)
+- **Directions are geographic, not name-matching.** `Tehran West` / `غرب تهران` selects
+  the districts that actually sit in the **western part** of the city, computed from each
+  district's map coordinates — so `north tehran` returns نیاوران، دربند، جماران (not
+  "districts with شمالی in the name"). Supports west / east / north / south / central.
+- A direction can also apply to a named area: `west tehranpars` → تهرانپارس غربی;
+  `north mashhad` → the northern Mashhad districts.
+- A real district name that happens to contain a direction word still works as a name
+  (`شهرک غرب` resolves to that exact district).
+- A plain area matching several districts gives a numbered list (pick some, or `a` = all).
 
 ### Filters are free-form
 
